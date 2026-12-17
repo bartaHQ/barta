@@ -11,7 +11,8 @@ JSON="content-type: application/json"
 npx wrangler dev --port 8799 --persist-to "$T/state" --var ADMIN_TOKEN:admin --var WEBHOOK_SIGNING_KEY:whk >"$T/dev.log" 2>&1 &
 DEV=$!
 AGENT=
-trap 'kill $DEV $AGENT 2>/dev/null; rm -rf "$T"' EXIT
+AGENT2=
+trap 'kill $DEV $AGENT $AGENT2 2>/dev/null; rm -rf "$T"' EXIT
 until curl -sf $H/3rdparty/v1/health >/dev/null; do sleep 1; done
 
 CODE=$(curl -sf -X POST -H "$ADMIN" $H/admin/pairings | jq -r .code)
@@ -37,6 +38,19 @@ curl -sf -u "barta:$KEY" $H/api/3rdparty/v1/messages/"$ID" | jq -e '.state == "F
 echo "inbound sms"
 curl -sf -u "barta:$KEY" $H/api/3rdparty/v1/inbox | jq -e '.[0].contentPreview == "Code 1234"' >/dev/null
 grep -q -- "-S -d 3" "$FAKE_LOG"
+echo "mmcli driver"
+CODE2=$(curl -sf -X POST -H "$ADMIN" $H/admin/pairings | jq -r .code)
+DEV2=$(BARTA_CONFIG="$T/mm.json" agent/target/release/barta-agent pair ws://localhost:8799/agent "$CODE2" | awk '{print $NF}')
+BARTA_CONFIG="$T/mm.json" BARTA_MMCLI="$PWD/test/fake-mmcli.sh" FAKE_LOG="$T/mmcli.log" agent/target/release/barta-agent &
+AGENT2=$!
+sleep 2
+ID=$(curl -sf -u "barta:$KEY" -H "$JSON" -d "{\"phoneNumbers\":[\"+64211234574\"],\"textMessage\":{\"text\":\"hi, from 'mmcli'\"},\"deviceId\":\"$DEV2\"}" $H/api/3rdparty/v1/messages | jq -r .id)
+sleep 4
+curl -sf -u "barta:$KEY" $H/api/3rdparty/v1/messages/"$ID" | jq -e '.state == "Sent"' >/dev/null
+grep -qF "text: hi, from 'mmcli'" "$T/mmcli.log"
+curl -sf -u "barta:$KEY" $H/api/3rdparty/v1/inbox | jq -e 'any(.[]; .contentPreview == "Login failed? Code 5678")' >/dev/null
+grep -q "delete-sms=/org/freedesktop/ModemManager1/SMS/7" "$T/mmcli.log"
+curl -sf -H "$ADMIN" $H/admin/devices | jq -e --arg d "$DEV2" '.[] | select(.id == $d) | .caps.driver == "mmcli"' >/dev/null
 echo "twilio sdk + signed status callback"
 (cd "$T" && npm install --silent --no-save twilio@5 >/dev/null 2>&1)
 export NODE_PATH="$T/node_modules" H KEY T

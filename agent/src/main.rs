@@ -1,4 +1,4 @@
-//! barta-agent: dials out to the barta hub, sends SMS through gsmctl, forwards received SMS.
+//! barta-agent: dials out to the barta hub, sends SMS through gsmctl (RutOS) or mmcli (ModemManager), forwards received SMS.
 //! Usage: barta-agent pair <wss-url> <code>   then   barta-agent
 
 use serde_json::{json, Value};
@@ -48,10 +48,11 @@ fn main() {
 
     // survives reconnects, so a resent job is not sent twice
     let mut done: VecDeque<String> = VecDeque::new();
+    let d = driver();
     let mut backoff = 1;
     loop {
         let started = Instant::now();
-        if let Err(e) = run(url, token, &mut done) {
+        if let Err(e) = run(url, token, d, &mut done) {
             eprintln!("link down: {e}");
         }
         if started.elapsed() > Duration::from_secs(60) {
@@ -92,9 +93,9 @@ fn pair(url: &str, code: &str, config: &str) -> Res<String> {
     }
 }
 
-fn run(url: &str, token: &str, done: &mut VecDeque<String>) -> Res {
+fn run(url: &str, token: &str, d: Driver, done: &mut VecDeque<String>) -> Res {
     let mut ws = connect(url, "authorization", &format!("Bearer {token}"))?;
-    ws.send(Message::text(hello().to_string()))?;
+    ws.send(Message::text(hello(d).to_string()))?;
     let mut forwarded: HashSet<String> = HashSet::new();
     let (mut last_rx, mut last_ping, mut last_poll) = (Instant::now(), Instant::now(), Instant::now() - TICK);
 
@@ -102,7 +103,7 @@ fn run(url: &str, token: &str, done: &mut VecDeque<String>) -> Res {
         match ws.read() {
             Ok(Message::Text(t)) => {
                 last_rx = Instant::now();
-                handle(&mut ws, &t, done, &mut forwarded)?;
+                handle(&mut ws, &t, d, done, &mut forwarded)?;
             }
             Ok(Message::Close(_)) => return Ok(()),
             Ok(_) => last_rx = Instant::now(),
@@ -117,8 +118,8 @@ fn run(url: &str, token: &str, done: &mut VecDeque<String>) -> Res {
             last_ping = Instant::now();
         }
         if last_poll.elapsed() >= TICK {
-            for m in inbox() {
-                if forwarded.insert(m["ref"].to_string()) {
+            for m in inbox(d) {
+                if forwarded.insert(m["ref"].as_str().unwrap_or_default().to_string()) {
                     ws.send(Message::text(m.to_string()))?;
                 }
             }
@@ -128,20 +129,23 @@ fn run(url: &str, token: &str, done: &mut VecDeque<String>) -> Res {
 }
 
 // firmware lets the hub flag vulnerable routers; caps tell it what else the device can do later
-fn hello() -> Value {
-    let fw = fs::read_to_string("/etc/version").unwrap_or_default();
+fn hello(d: Driver) -> Value {
+    let fw = fs::read_to_string("/etc/version")
+        .or_else(|_| fs::read_to_string("/etc/os-release").map(|s| s.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).unwrap_or_default().trim_matches('"').to_string()))
+        .unwrap_or_default();
     let tailscale = ["tailscale", "/usr/local/usr/sbin/tailscale"].iter().any(|b| Command::new(b).arg("version").output().is_ok());
     let caps: Vec<&str> = if tailscale { vec!["sms", "tailscale"] } else { vec!["sms"] };
-    json!({ "t": "hello", "v": 1, "caps": caps, "fw": fw.trim() })
+    let driver = if d == Driver::Gsmctl { "gsmctl" } else { "mmcli" };
+    json!({ "t": "hello", "v": 1, "caps": caps, "fw": fw.trim(), "driver": driver })
 }
 
-fn handle(ws: &mut Ws, text: &str, done: &mut VecDeque<String>, forwarded: &mut HashSet<String>) -> Res {
+fn handle(ws: &mut Ws, text: &str, d: Driver, done: &mut VecDeque<String>, forwarded: &mut HashSet<String>) -> Res {
     let Ok(m) = serde_json::from_str::<Value>(text) else { return Ok(()) };
     match m["t"].as_str() {
         Some("send") => {
             let (id, to, body) = (m["id"].as_str().unwrap_or_default(), m["to"].as_str().unwrap_or_default(), m["text"].as_str().unwrap_or_default());
             let key = format!("{id}/{to}");
-            let result = if done.contains(&key) { Ok(()) } else { send_sms(to, body) };
+            let result = if done.contains(&key) { Ok(()) } else { send_sms(d, to, body) };
             if result.is_ok() && !done.contains(&key) {
                 done.push_back(key);
                 if done.len() > 1000 {
@@ -158,36 +162,92 @@ fn handle(ws: &mut Ws, text: &str, done: &mut VecDeque<String>, forwarded: &mut 
         }
         Some("ack") => {
             let r = m["ref"].as_str().unwrap_or_default();
-            if r.bytes().all(|b| b.is_ascii_digit()) && !r.is_empty() {
-                gsmctl(&["-S", "-d", r]).ok();
-                forwarded.remove(&m["ref"].to_string());
-            }
+            delete(d, r);
+            forwarded.remove(r);
         }
         _ => {}
     }
     Ok(())
 }
 
-fn gsmctl(args: &[&str]) -> Result<String, String> {
-    let bin = env::var("BARTA_GSMCTL").unwrap_or_else(|_| "gsmctl".into());
-    let out = Command::new(bin).args(args).output().map_err(|e| e.to_string())?;
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    // gsmctl reports errors on stderr and still exits 0 (seen on 7.10.2)
-    let all = format!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
-    let lower = all.to_lowercase();
-    if !out.status.success() || lower.contains("error") || lower.contains("fail") {
-        return Err(all.trim().chars().take(200).collect());
-    }
-    Ok(stdout)
+/// The local SMS tool: Teltonika's gsmctl, or ModemManager's mmcli on any Linux.
+#[derive(Clone, Copy, PartialEq)]
+enum Driver {
+    Gsmctl,
+    Mmcli,
 }
 
-fn send_sms(to: &str, text: &str) -> Result<(), String> {
+fn bin(d: Driver) -> String {
+    match d {
+        Driver::Gsmctl => env::var("BARTA_GSMCTL").unwrap_or_else(|_| "gsmctl".into()),
+        Driver::Mmcli => env::var("BARTA_MMCLI").unwrap_or_else(|_| "mmcli".into()),
+    }
+}
+
+fn driver() -> Driver {
+    let gsmctl = env::var("BARTA_MMCLI").is_err() && Command::new(bin(Driver::Gsmctl)).arg("--help").output().is_ok();
+    if gsmctl { Driver::Gsmctl } else { Driver::Mmcli }
+}
+
+// failure = non-zero exit or "error" on stderr; stdout is left alone, since SMS text can say "failed"
+fn exec(d: Driver, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(bin(d)).args(args).output().map_err(|e| e.to_string())?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // gsmctl reports errors on stderr and still exits 0 (seen on 7.10.2 and 7.24.12)
+    if !out.status.success() || stderr.to_lowercase().contains("error") {
+        return Err(stderr.trim().chars().take(200).collect());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn send_sms(d: Driver, to: &str, text: &str) -> Result<(), String> {
     let digits = to.strip_prefix('+').unwrap_or(to);
     if !(3..=15).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err("bad number".into());
     }
     // argv, never a shell: the text cannot inject commands
-    gsmctl(&["-S", "-s", &format!("{to} {text}")]).map(|_| ())
+    match d {
+        Driver::Gsmctl => exec(d, &["-S", "-s", &format!("{to} {text}")]).map(|_| ()),
+        Driver::Mmcli => {
+            // text goes through a file, so quotes and commas in it need no escaping
+            let file = env::temp_dir().join(format!("barta-{}.txt", std::process::id()));
+            fs::write(&file, text).map_err(|e| e.to_string())?;
+            let created = exec(d, &["-J", "-m", "any", &format!("--messaging-create-sms=number='{to}'"), &format!("--messaging-create-sms-with-text={}", file.display())]);
+            fs::remove_file(&file).ok();
+            let path = serde_json::from_str::<Value>(&created?).ok().and_then(|v| v["modem"]["messaging"]["created-sms"].as_str().map(String::from)).ok_or("no sms created")?;
+            let sent = exec(d, &["-s", &path, "--send"]);
+            delete(d, &path);
+            sent.map(|_| ())
+        }
+    }
+}
+
+fn delete(d: Driver, r: &str) {
+    match d {
+        Driver::Gsmctl if !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()) => exec(d, &["-S", "-d", r]).ok(),
+        Driver::Mmcli if r.strip_prefix("/org/freedesktop/ModemManager1/SMS/").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) => {
+            exec(d, &["-m", "any", &format!("--messaging-delete-sms={r}")]).ok()
+        }
+        _ => None,
+    };
+}
+
+fn inbox(d: Driver) -> Vec<Value> {
+    match d {
+        Driver::Gsmctl => exec(d, &["-S", "-l", "all"]).map(|out| parse_inbox(&out)).unwrap_or_default(),
+        Driver::Mmcli => {
+            let list: Value = exec(d, &["-J", "-m", "any", "--messaging-list-sms"]).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            let paths: Vec<String> = list["modem.messaging.sms"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect();
+            paths.iter().filter_map(|path| parse_mmcli_sms(path, &exec(d, &["-J", "-s", path]).ok()?)).collect()
+        }
+    }
+}
+
+/// Turns `mmcli -J -s <path>` into a recv frame; only complete received messages count.
+fn parse_mmcli_sms(path: &str, out: &str) -> Option<Value> {
+    let v: Value = serde_json::from_str(out).ok()?;
+    let sms = &v["sms"];
+    (sms["properties"]["state"] == "received").then(|| json!({ "t": "recv", "ref": path, "from": sms["content"]["number"], "text": sms["content"]["text"], "at": sms["properties"]["timestamp"] }))
 }
 
 /// Parses `gsmctl -S -l all` blocks of `Index:`, `Date:`, `Sender:`, `Text:`, `Status:` lines.
@@ -214,10 +274,6 @@ fn parse_inbox(out: &str) -> Vec<Value> {
     msgs.into_iter().filter(|m| !m["from"].as_str().unwrap_or_default().is_empty()).collect()
 }
 
-fn inbox() -> Vec<Value> {
-    gsmctl(&["-S", "-l", "all"]).map(|out| parse_inbox(&out)).unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -229,5 +285,15 @@ mod tests {
         assert_eq!(m[0]["text"], "Hello\nsecond line");
         assert_eq!(m[1]["from"], "+6421000000");
         assert_eq!(m[1]["at"], "2026-11-27 09:00:00");
+    }
+
+    #[test]
+    fn parses_mmcli_sms() {
+        let received = r#"{"sms":{"content":{"number":"+6421999","text":"Login failed? Code 5678"},"properties":{"state":"received","timestamp":"2026-12-17T10:00:00+13:00"}}}"#;
+        let m = super::parse_mmcli_sms("/org/freedesktop/ModemManager1/SMS/7", received).unwrap();
+        assert_eq!(m["from"], "+6421999");
+        assert_eq!(m["text"], "Login failed? Code 5678");
+        let stored = r#"{"sms":{"content":{"number":"+64","text":"x"},"properties":{"state":"stored"}}}"#;
+        assert!(super::parse_mmcli_sms("/org/freedesktop/ModemManager1/SMS/8", stored).is_none());
     }
 }

@@ -185,7 +185,7 @@ export class Hub extends DurableObject {
       return;
     }
     this.seen(device);
-    if (m.t === "hello") this.sql.exec("UPDATE devices SET caps = ? WHERE id = ?", JSON.stringify({ caps: m.caps ?? [], fw: m.fw ?? null }), device);
+    if (m.t === "hello") this.sql.exec("UPDATE devices SET caps = ? WHERE id = ?", JSON.stringify({ caps: m.caps ?? [], fw: m.fw ?? null, driver: m.driver ?? null }), device);
     if (m.t === "sent" || m.t === "failed") {
       const state = m.t === "sent" ? "Sent" : "Failed";
       this.sql.exec("UPDATE sms SET state = ?, error = ? WHERE id = ? AND phone = ? AND device = ?", state, m.error ?? null, m.id, m.to, device);

@@ -1,0 +1,12 @@
+*.DS_Store
+_reference/research/r1-teltonika.md
+_reference/research/r2-other-hardware.md
+_reference/research/r3-cloudflare-free.md
+_reference/research/r4-api-emulation.md
+_reference/research/r5-landscape-template.md
+_reference/research/r6-future-vpn-otp.md
+_reference/research/w1-trb140-agent.md
+_reference/research/w2-sdk-overrides.md
+_reference/research/w3-novelty.md
+_reference/research/w4-agent-language.md
+_reference/research/w5-market-share.md

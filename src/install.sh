@@ -39,5 +39,9 @@ start_service() {
 INIT
 chmod 755 /etc/init.d/barta
 /etc/init.d/barta enable
+# survive firmware upgrades that keep settings
+for f in "$BIN" /etc/barta.json /etc/init.d/barta /etc/rc.d/S99barta; do
+  grep -qx "$f" /etc/sysupgrade.conf 2>/dev/null || echo "$f" >> /etc/sysupgrade.conf
+done
 /etc/init.d/barta restart
 echo "barta-agent running"

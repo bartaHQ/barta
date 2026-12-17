@@ -29,6 +29,10 @@ ID=$(curl -sf -u "barta:$KEY" -H "$JSON" -d '{"phoneNumbers":["+64211234568"],"t
 sleep 4
 grep -q -- "-S -s +64211234567 hi from smtp2go" "$FAKE_LOG"
 curl -sf -u "barta:$KEY" $H/api/3rdparty/v1/messages/"$ID" | jq -e '.state == "Sent"' >/dev/null
+echo "send failure"
+ID=$(curl -sf -u "barta:$KEY" -H "$JSON" -d '{"phoneNumbers":["+64211234569"],"textMessage":{"text":"no sim"}}' $H/api/3rdparty/v1/messages | jq -r .id)
+sleep 3
+curl -sf -u "barta:$KEY" $H/api/3rdparty/v1/messages/"$ID" | jq -e '.state == "Failed"' >/dev/null
 echo "inbound sms"
 curl -sf -u "barta:$KEY" $H/api/3rdparty/v1/inbox | jq -e '.[0].contentPreview == "Code 1234"' >/dev/null
 grep -q -- "-S -d 3" "$FAKE_LOG"

@@ -164,10 +164,11 @@ fn gsmctl(args: &[&str]) -> Result<String, String> {
     let bin = env::var("BARTA_GSMCTL").unwrap_or_else(|_| "gsmctl".into());
     let out = Command::new(bin).args(args).output().map_err(|e| e.to_string())?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    // ponytail: gsmctl output varies by firmware; verify these markers on real hardware
-    let lower = stdout.to_lowercase();
+    // gsmctl reports errors on stderr and still exits 0 (seen on 7.10.2)
+    let all = format!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    let lower = all.to_lowercase();
     if !out.status.success() || lower.contains("error") || lower.contains("fail") {
-        return Err(stdout.trim().chars().take(200).collect());
+        return Err(all.trim().chars().take(200).collect());
     }
     Ok(stdout)
 }

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs barta-agent on an OpenWrt / RutOS device.
+# Installs barta-agent on OpenWrt / RutOS (procd) or systemd Linux.
 # Usage: wget -qO- https://{{HOST}}/install.sh | sh -s <pairing-code>
 set -e
 CODE="$1"
@@ -24,6 +24,33 @@ fetch "$URL.sha256" /tmp/barta-agent.sha256
 chmod 755 "$BIN.new" && mv "$BIN.new" "$BIN"
 
 "$BIN" pair "wss://{{HOST}}/agent" "$CODE"
+
+# Raspberry Pi and other systemd Linux (ModemManager does the SMS)
+if [ ! -f /etc/rc.common ] && command -v systemctl >/dev/null; then
+  cat > /etc/systemd/system/barta-agent.service <<'UNIT'
+[Unit]
+Description=barta agent
+After=network-online.target ModemManager.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/barta-agent
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable barta-agent
+  systemctl restart barta-agent
+  echo "barta-agent running"
+  exit 0
+fi
 
 [ -f /etc/rc.common ] || { echo "paired. run $BIN under your service manager"; exit 0; }
 cat > /etc/init.d/barta <<'INIT'

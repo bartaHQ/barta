@@ -52,7 +52,8 @@ curl -sf -u "barta:$KEY" $H/api/3rdparty/v1/inbox | jq -e 'any(.[]; .contentPrev
 grep -q "delete-sms=/org/freedesktop/ModemManager1/SMS/7" "$T/mmcli.log"
 curl -sf -H "$ADMIN" $H/admin/devices | jq -e --arg d "$DEV2" '.[] | select(.id == $d) | .caps.driver == "mmcli"' >/dev/null
 echo "twilio sdk + signed status callback"
-(cd "$T" && npm install --silent --no-save twilio@5 >/dev/null 2>&1)
+# official provider sdks, installed together (a later --no-save install would prune the earlier ones)
+(cd "$T" && npm install --silent --no-save twilio@5 telnyx @aws-sdk/client-sns @vonage/server-sdk >/dev/null 2>&1)
 export NODE_PATH="$T/node_modules" H KEY T
 node -e '
   const twilio = require("twilio");
@@ -79,7 +80,6 @@ node -e '
 '
 grep -qx valid "$T/cb"
 echo "telnyx sdk (env only)"
-(cd "$T" && npm install --silent --no-save telnyx >/dev/null 2>&1)
 TELNYX_BASE_URL="$H/v2" TELNYX_API_KEY="$KEY" node -e '
   const Telnyx = require("telnyx");
   const client = new (Telnyx.default ?? Telnyx)();
@@ -92,7 +92,6 @@ TELNYX_BASE_URL="$H/v2" TELNYX_API_KEY="$KEY" node -e '
 '
 
 echo "aws sns sdk (env only)"
-(cd "$T" && npm install --silent --no-save @aws-sdk/client-sns >/dev/null 2>&1)
 AWS_ENDPOINT_URL_SNS="$H" AWS_REGION=ap-southeast-2 AWS_ACCESS_KEY_ID=$(echo "$KEYS" | jq -r .aws.accessKeyId) AWS_SECRET_ACCESS_KEY=$(echo "$KEYS" | jq -r .aws.secretAccessKey) node -e '
   const { SNSClient, PublishCommand } = require("@aws-sdk/client-sns");
   new SNSClient({}).send(new PublishCommand({ PhoneNumber: "+64211234572", Message: "hi from sns" }))
@@ -107,7 +106,6 @@ AWS_ENDPOINT_URL_SNS="$H" AWS_REGION=ap-southeast-2 AWS_ACCESS_KEY_ID=$(echo "$K
     .then(() => process.exit(1), (e) => process.exit(e.name === "SignatureDoesNotMatch" ? 0 : 1));
 '
 echo "vonage sdk (restHost)"
-(cd "$T" && npm install --silent --no-save @vonage/server-sdk >/dev/null 2>&1)
 # the sdk itself trips a node deprecation warning
 NODE_NO_WARNINGS=1 node -e '
   const { Vonage } = require("@vonage/server-sdk");
@@ -118,6 +116,19 @@ NODE_NO_WARNINGS=1 node -e '
 '
 sleep 3
 curl -sf -u "barta:$KEY" $H/api/3rdparty/v1/messages/"$(cat "$T/vonage")" | jq -e '.state == "Sent" and .recipients[0].phoneNumber == "+64211234573"' >/dev/null
+echo "provider-format webhooks, checked with each sdk"
+export TELNYX_PUBLIC_KEY=$(curl -sf -H "$ADMIN" $H/admin/webhook-keys | jq -r .telnyxPublicKey)
+NODE_NO_WARNINGS=1 node test/hook-receiver.cjs &
+for f in sg tw tx vn; do
+  format=$(echo "sg:smsgate tw:twilio tx:telnyx vn:vonage" | tr ' ' '\n' | grep "^$f:" | cut -d: -f2)
+  for e in received sent; do
+    curl -sf -u "barta:$KEY" -H "$JSON" -d "{\"url\":\"http://localhost:8797/$f\",\"event\":\"sms:$e\",\"format\":\"$format\"}" $H/api/3rdparty/v1/webhooks >/dev/null
+  done
+done
+touch "$FAKE_LOG.more"
+curl -sf -u "barta:$KEY" -H "$JSON" -d '{"phoneNumbers":["+64211234575"],"textMessage":{"text":"hook send"}}' $H/api/3rdparty/v1/messages >/dev/null
+sleep 14
+[ "$(grep -c " valid$" "$T/hooks")" = 8 ] || { cat "$T/hooks"; exit 1; }
 echo "admin"
 curl -sf -H "$ADMIN" $H/admin/devices | jq -e '.[0].online and (.[0].caps.caps | index("sms"))' >/dev/null
 curl -sf $H/admin | grep -q "ADMIN_TOKEN"

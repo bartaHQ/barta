@@ -29,6 +29,8 @@ const parseBody = (text, type) => {
     return null;
   }
 };
+// webhooks must be https; plain http only to localhost, for local testing
+const LOCAL_OR_HTTPS = /^(https:\/\/|http:\/\/localhost[:/])/;
 const SNS_NS = "http://sns.amazonaws.com/doc/2010-03-31/";
 const snsXml = (status, inner) => new Response(`<?xml version="1.0"?>\n${inner}`, { status, headers: { "content-type": "text/xml" } });
 const snsFault = (status, code, message) =>
@@ -121,6 +123,7 @@ export class Hub extends DurableObject {
       return Response.json({ id, key, aws: { accessKeyId: `BK${id}`, secretAccessKey: await this.awsSecret(id) } });
     }
     if (route === "GET keys") return Response.json(this.sql.exec("SELECT id, name, created FROM keys").toArray());
+    if (route === "GET webhook-keys") return Response.json({ telnyxPublicKey: (await this.telnyxKeys()).publicKey });
     if (route === "GET devices")
       return Response.json(
         this.sql.exec("SELECT id, name, caps, last_seen FROM devices").toArray().map((d) => ({ ...d, caps: JSON.parse(d.caps ?? "{}"), online: this.ctx.getWebSockets(d.id).length > 0 })),
@@ -201,32 +204,90 @@ export class Hub extends DurableObject {
     if (m.t === "sent" || m.t === "failed") {
       const state = m.t === "sent" ? "Sent" : "Failed";
       this.sql.exec("UPDATE sms SET state = ?, error = ? WHERE id = ? AND phone = ? AND device = ?", state, m.error ?? null, m.id, m.to, device);
-      const at = new Date().toISOString();
-      this.notify(`sms:${m.t}`, device, { messageId: m.id, recipient: m.to, ...(m.t === "sent" ? { sentAt: at } : { reason: m.error, failedAt: at }) });
-      this.statusCallback(m.id, m.to, state);
+      const e = { id: m.id, phone: m.to, at: Date.now(), error: m.error };
+      this.notify(`sms:${m.t}`, device, e);
+      const cb = this.sql.exec("SELECT url, account FROM callbacks WHERE id = ?", m.id).toArray()[0];
+      if (cb) this.deliver({ ...cb, format: "twilio" }, `sms:${m.t}`, device, e);
     }
     if (m.t === "recv") {
       // ponytail: a lost ack means the agent resends and the inbox gets a duplicate
-      const id = random(8);
+      const id = random(16);
       const at = Date.parse(m.at) || Date.now();
       this.sql.exec("INSERT INTO inbox VALUES (?, ?, ?, ?, ?)", id, device, m.from, m.text, at);
       ws.send(JSON.stringify({ t: "ack", ref: m.ref }));
-      this.notify("sms:received", device, { messageId: id, message: m.text, sender: m.from, receivedAt: iso(at) });
+      this.notify("sms:received", device, { id, phone: m.from, text: m.text, at });
     }
   }
 
-  // SMSGate-style signed webhooks; ponytail: one attempt, add retries when someone misses events
-  notify(event, deviceId, payload) {
+  // ponytail: one attempt per webhook; add retries when someone misses events
+  notify(event, device, e) {
+    for (const hook of this.sql.exec("SELECT id, url, format, account FROM webhooks WHERE event = ?", event).toArray()) this.deliver(hook, event, device, e);
+  }
+
+  deliver(hook, event, device, e) {
+    const send = this.render(hook, event, device, e).then((r) => r && fetch(hook.url, { method: "POST", ...r }));
+    this.ctx.waitUntil(send.catch(() => {}));
+  }
+
+  // one event (`e`: id, phone, text, at, error) in the shape and signature each provider's apps expect
+  async render(hook, event, device, e) {
     const key = this.env.WEBHOOK_SIGNING_KEY;
-    if (!key) return;
-    for (const hook of this.sql.exec("SELECT id, url FROM webhooks WHERE event = ?", event).toArray()) {
-      const body = JSON.stringify({ deviceId, event, id: random(8), webhookId: hook.id, payload });
-      const ts = String(Math.floor(Date.now() / 1000));
-      const send = hmac(key, body + ts).then((sig) => hex(sig)).then((sig) =>
-        fetch(hook.url, { method: "POST", headers: { "content-type": "application/json", "x-signature": sig, "x-timestamp": ts }, body }),
-      );
-      this.ctx.waitUntil(send.catch(() => {}));
+    const ts = String(Math.floor(Date.now() / 1000));
+    const received = event === "sms:received";
+    const failed = event === "sms:failed";
+
+    if (hook.format === "telnyx") {
+      const payload = received
+        ? { record_type: "message", direction: "inbound", id: e.id, type: "SMS", from: { phone_number: e.phone }, to: [], text: e.text, received_at: iso(e.at), parts: Number(segments(e.text)) }
+        : this.telnyxMessage(e.id);
+      const type = received ? "message.received" : failed ? "message.finalized" : "message.sent";
+      const body = JSON.stringify({ data: { event_type: type, id: crypto.randomUUID(), occurred_at: iso(e.at), payload, record_type: "event" }, meta: { attempt: 1, delivered_to: hook.url } });
+      const { privateKey } = await this.telnyxKeys();
+      const sig = base64(await crypto.subtle.sign("Ed25519", privateKey, enc(`${ts}|${body}`)));
+      return { headers: { "content-type": "application/json", "telnyx-signature-ed25519": sig, "telnyx-timestamp": ts }, body };
     }
+    if (!key) return null;
+
+    if (hook.format === "twilio") {
+      const account = hook.account || "ACbarta";
+      const status = failed ? "failed" : "sent";
+      const params = received
+        ? { AccountSid: account, ApiVersion: "2010-04-01", Body: e.text, From: e.phone, MessageSid: `SM${e.id}`, NumMedia: "0", NumSegments: segments(e.text), SmsMessageSid: `SM${e.id}`, SmsSid: `SM${e.id}`, SmsStatus: "received", To: "" }
+        : { AccountSid: account, ApiVersion: "2010-04-01", From: "", MessageSid: e.id, MessageStatus: status, SmsSid: e.id, SmsStatus: status, To: e.phone, ...(failed && { ErrorCode: "30008" }) };
+      const signed = hook.url + Object.keys(params).sort().map((k) => k + params[k]).join("");
+      const sig = base64(await hmac(key, signed, "SHA-1"));
+      return { headers: { "content-type": "application/x-www-form-urlencoded", "x-twilio-signature": sig }, body: new URLSearchParams(params) };
+    }
+
+    if (hook.format === "vonage") {
+      const time = new Date(e.at).toISOString().replace("T", " ").slice(0, 19);
+      const base = { messageId: e.id, msisdn: e.phone.replace(/^\+/, ""), to: "", "message-timestamp": time, timestamp: ts, nonce: crypto.randomUUID() };
+      const params = received
+        ? { ...base, text: e.text, type: /^[\x20-\x7e\n\r]*$/.test(e.text) ? "text" : "unicode", keyword: e.text.split(/\s/)[0].toUpperCase() }
+        : { ...base, "network-code": "", price: "0", status: failed ? "failed" : "accepted", scts: time.replace(/\D/g, "").slice(2, 12), "err-code": failed ? "99" : "0" };
+      // Vonage signed webhooks, sha256hmac: sorted &key=value with & and = in values replaced by _
+      params.sig = hex(await hmac(key, Object.keys(params).sort().map((k) => `&${k}=${String(params[k]).replace(/[&=]/g, "_")}`).join("")));
+      return { headers: { "content-type": "application/json" }, body: JSON.stringify(params) };
+    }
+
+    const payload = received
+      ? { messageId: e.id, message: e.text, sender: e.phone, receivedAt: iso(e.at) }
+      : { messageId: e.id, recipient: e.phone, ...(failed ? { reason: e.error, failedAt: iso(e.at) } : { sentAt: iso(e.at) }) };
+    const body = JSON.stringify({ deviceId: device, event, id: random(8), webhookId: hook.id, payload });
+    return { headers: { "content-type": "application/json", "x-signature": hex(await hmac(key, body + ts)), "x-timestamp": ts }, body };
+  }
+
+  // barta's own Ed25519 pair for Telnyx-style signatures; apps verify with the public key from /admin/webhook-keys
+  async telnyxKeys() {
+    let jwk = JSON.parse(this.sql.exec("SELECT v FROM meta WHERE k = 'ed25519'").toArray()[0]?.v ?? "null");
+    if (!jwk) {
+      const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+      jwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
+      this.sql.exec("INSERT OR REPLACE INTO meta VALUES ('ed25519', ?)", JSON.stringify(jwk));
+    }
+    const privateKey = await crypto.subtle.importKey("jwk", jwk, { name: "Ed25519" }, false, ["sign"]);
+    const publicKey = btoa(atob(jwk.x.replace(/-/g, "+").replace(/_/g, "/")));
+    return { privateKey, publicKey };
   }
 
   // shared by every API flavour; returns { error, status } or the message state
@@ -272,7 +333,7 @@ export class Hub extends DurableObject {
       const id = `SM${random(16)}`;
       const r = this.queue([body.To], body.Body, { id });
       if (r.error) return twilioError(r.status, r.status === 429 ? 20429 : 21610, r.error);
-      if (/^(https:\/\/|http:\/\/localhost[:/])/.test(body.StatusCallback ?? "")) this.sql.exec("INSERT INTO callbacks VALUES (?, ?, ?)", id, body.StatusCallback, account);
+      if (LOCAL_OR_HTTPS.test(body.StatusCallback ?? "")) this.sql.exec("INSERT INTO callbacks VALUES (?, ?, ?)", id, body.StatusCallback, account);
       return Response.json(this.twilioMessage(account, id), { status: 201 });
     }
     const msg = method === "GET" && sid && this.twilioMessage(account, sid);
@@ -305,21 +366,6 @@ export class Hub extends DurableObject {
       to: r.phone,
       uri: `${uri}.json`,
     };
-  }
-
-  // Twilio StatusCallback, signed like Twilio does, with WEBHOOK_SIGNING_KEY as the auth token
-  statusCallback(id, to, state) {
-    const key = this.env.WEBHOOK_SIGNING_KEY;
-    const cb = key && this.sql.exec("SELECT url, account FROM callbacks WHERE id = ?", id).toArray()[0];
-    if (!cb) return;
-    const status = TWILIO_STATUS[state];
-    const params = { AccountSid: cb.account, ApiVersion: "2010-04-01", From: "", MessageSid: id, MessageStatus: status, SmsSid: id, SmsStatus: status, To: to };
-    if (state === "Failed") params.ErrorCode = "30008";
-    const signed = cb.url + Object.keys(params).sort().map((k) => k + params[k]).join("");
-    const send = hmac(key, signed, "SHA-1").then((sig) =>
-      fetch(cb.url, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", "x-twilio-signature": base64(sig) }, body: new URLSearchParams(params) }),
-    );
-    this.ctx.waitUntil(send.catch(() => {}));
   }
 
   // Telnyx: send and retrieve; `from` is ignored, the SIM decides
@@ -426,12 +472,14 @@ export class Hub extends DurableObject {
           .toArray()
           .map((m) => ({ id: m.id, type: "SMS", sender: m.sender, contentPreview: m.body, createdAt: iso(m.received) })),
       );
-    if (route === "GET webhooks") return Response.json(this.sql.exec("SELECT id, url, event FROM webhooks").toArray());
+    if (route === "GET webhooks") return Response.json(this.sql.exec("SELECT id, url, event, format FROM webhooks").toArray());
     if (route === "POST webhooks") {
       if (!this.env.WEBHOOK_SIGNING_KEY) return fail(503, "set WEBHOOK_SIGNING_KEY first");
-      if (!/^https:\/\//.test(body?.url ?? "") || !/^sms:(received|sent|failed)$/.test(body?.event ?? "")) return fail(400, "https url and event sms:received|sent|failed");
-      const hook = { id: body.id || random(8), url: body.url, event: body.event };
-      this.sql.exec("INSERT OR REPLACE INTO webhooks (id, url, event) VALUES (?, ?, ?)", hook.id, hook.url, hook.event);
+      const format = body?.format ?? "smsgate";
+      if (!LOCAL_OR_HTTPS.test(body?.url ?? "") || !/^sms:(received|sent|failed)$/.test(body?.event ?? "") || !/^(smsgate|twilio|telnyx|vonage)$/.test(format))
+        return fail(400, "https url, event sms:received|sent|failed, format smsgate|twilio|telnyx|vonage");
+      const hook = { id: body.id || random(8), url: body.url, event: body.event, format };
+      this.sql.exec("INSERT OR REPLACE INTO webhooks VALUES (?, ?, ?, ?, ?)", hook.id, hook.url, hook.event, format, body.account ?? null);
       return Response.json(hook, { status: 201 });
     }
     if (route === "DELETE webhooks/:id") {

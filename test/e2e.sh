@@ -63,6 +63,19 @@ node -e '
   })().catch((e) => { console.error(e.message); process.exit(1); });
 '
 grep -qx valid "$T/cb"
+echo "telnyx sdk (env only)"
+(cd "$T" && npm install --silent --no-save telnyx >/dev/null 2>&1)
+TELNYX_BASE_URL="$H/v2" TELNYX_API_KEY="$KEY" node -e '
+  const Telnyx = require("telnyx");
+  const client = new (Telnyx.default ?? Telnyx)();
+  (async () => {
+    const { data } = await client.messages.send({ from: "+6400", to: "+64211234571", text: "hi from telnyx" });
+    await new Promise((r) => setTimeout(r, 3000));
+    const got = await client.messages.retrieve(data.id);
+    if (got.data.to[0].status !== "sent") throw new Error("status " + got.data.to[0].status);
+  })().catch((e) => { console.error(e.message); process.exit(1); });
+'
+
 echo "admin"
 curl -sf -H "$ADMIN" $H/admin/devices | jq -e '.[0].online and (.[0].caps.caps | index("sms"))' >/dev/null
 curl -sf $H/admin | grep -q "ADMIN_TOKEN"

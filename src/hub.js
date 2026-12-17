@@ -14,6 +14,8 @@ const hmac = async (key, data, hash = "SHA-256") =>
 const base64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
 const rfc2822 = (ms) => ms && new Date(ms).toUTCString().replace("GMT", "+0000");
 const TWILIO_STATUS = { Pending: "queued", Processed: "sending", Sent: "sent", Delivered: "delivered", Failed: "failed" };
+const TELNYX_STATUS = { ...TWILIO_STATUS, Failed: "sending_failed" };
+const telnyxError = (status, detail) => Response.json({ errors: [{ code: String(status), title: "Error", detail }] }, { status });
 const twilioError = (status, code, message) => Response.json({ code, message, more_info: `https://www.twilio.com/docs/errors/${code}`, status }, { status });
 // rough GSM-7 / UCS-2 segment count
 const segments = (text) => {
@@ -70,6 +72,8 @@ export class Hub extends DurableObject {
     if (path === "/v3/sms/send" && req.method === "POST") return this.smtp2go(authed, body);
     const twilio = path.match(/^\/2010-04-01\/Accounts\/([^/]+)\/Messages(?:\/([^/]+))?\.json$/);
     if (twilio) return authed ? this.twilio(req.method, twilio[1], twilio[2], body) : twilioError(401, 20003, "Authenticate");
+    const telnyx = path.match(/^\/v2\/messages(?:\/([^/]+))?$/);
+    if (telnyx) return authed ? this.telnyx(req.method, telnyx[1], body) : telnyxError(401, "Authentication failed");
     if (!authed) return fail(401, "unauthorized");
     if (path.startsWith("/3rdparty/v1/")) return this.smsgate(req.method, path.split("/").slice(3), body, url);
     return fail(404, "not found");
@@ -296,6 +300,35 @@ export class Hub extends DurableObject {
       fetch(cb.url, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", "x-twilio-signature": base64(sig) }, body: new URLSearchParams(params) }),
     );
     this.ctx.waitUntil(send.catch(() => {}));
+  }
+
+  // Telnyx: send and retrieve; `from` is ignored, the SIM decides
+  // ponytail: no ed25519-signed webhooks yet; add when a Telnyx user needs delivery events
+  telnyx(method, id, body) {
+    if (method === "POST" && !id) {
+      const r = this.queue([body?.to], body?.text, { id: crypto.randomUUID() });
+      return r.error ? telnyxError(r.status === 503 ? 503 : r.status === 429 ? 429 : 422, r.error) : Response.json({ data: this.telnyxMessage(r.id) });
+    }
+    const msg = method === "GET" && id && this.telnyxMessage(id);
+    return msg ? Response.json({ data: msg }) : telnyxError(404, "Resource not found");
+  }
+
+  telnyxMessage(id) {
+    const r = this.sql.exec("SELECT phone, body, state, error, created FROM sms WHERE id = ?", id).toArray()[0];
+    if (!r) return null;
+    return {
+      record_type: "message",
+      direction: "outbound",
+      id,
+      type: "SMS",
+      to: [{ phone_number: r.phone, status: TELNYX_STATUS[r.state] }],
+      text: r.body,
+      parts: Number(segments(r.body)),
+      received_at: iso(r.created),
+      sent_at: null,
+      completed_at: null,
+      errors: r.error ? [{ code: "40300", title: "Send failed", detail: r.error }] : [],
+    };
   }
 
   // SMTP2GO POST /v3/sms/send

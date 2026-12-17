@@ -4,7 +4,9 @@
 
 barta runs on the Cloudflare Workers free plan. A small agent on your 4G router dials out to it. Your apps call barta the way they already call SMTP2GO or SMSGate. No per-message fees, no sender registration, no open ports at home.
 
-Supported today: Teltonika TRB140 (and other RutOS devices with `gsmctl`).
+Supported today:
+- Teltonika TRB140, and other RutOS routers with `gsmctl`.
+- Any Linux box with a 4G modem and ModemManager, e.g. a Raspberry Pi with a USB dongle. Run `sudo apt install modemmanager` first.
 
 ## Setup
 
@@ -12,7 +14,7 @@ Supported today: Teltonika TRB140 (and other RutOS devices with `gsmctl`).
 
 1. Click **Deploy to Cloudflare**. Set `ADMIN_TOKEN` and `WEBHOOK_SIGNING_KEY` to long random strings.
 2. Open `https://<your-worker>/admin` and paste your `ADMIN_TOKEN`.
-3. Click **Pair a device**. Paste the `install` line it shows into the router over SSH.
+3. Click **Pair a device**. Paste the `install` line it shows into the router (or Pi) over SSH, as root.
 4. Click **New API key**.
 5. Point your app at `https://<your-worker>` with that key.
 
@@ -120,7 +122,7 @@ More in [docs/architecture.md](docs/architecture.md). Router hardening and recov
 
 ## Coming next
 
-Telnyx and Vonage delivery events. Inbound SMS in each provider's webhook format. More routers: Linux + ModemManager, Android, MikroTik, GL.iNet.
+Telnyx and Vonage delivery events. Inbound SMS in each provider's webhook format. More devices: Android, MikroTik, GL.iNet.
 
 ## Develop
 

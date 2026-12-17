@@ -9,14 +9,14 @@ your app ──HTTPS──▶ Cloudflare Worker ──▶ Hub (Durable Object, S
   Twilio, Telnyx, SNS, Vonage APIs             │
                                          barta-agent (on the TRB140)
                                                │
-                                             gsmctl ──▶ SIM
+                                       gsmctl / mmcli ──▶ SIM
 ```
 
 ## Pieces
 
 - **Worker** (`src/`). Plain JavaScript. Routes requests to one Hub.
 - **Hub** (`src/hub.js`). One Durable Object. Stores keys, devices and messages in its SQLite. Holds every device socket.
-- **Agent** (`agent/`). One small Rust binary on the device. Dials out, sends SMS, forwards received SMS.
+- **Agent** (`agent/`). One small Rust binary on the device. Dials out, sends SMS, forwards received SMS. Drivers: `gsmctl` (Teltonika RutOS) and `mmcli` (ModemManager on any Linux). It picks whichever exists.
 
 ## APIs
 

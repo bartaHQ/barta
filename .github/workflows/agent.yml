@@ -1,0 +1,27 @@
+# Builds barta-agent for each device target and attaches it to the release for the pushed tag.
+name: agent
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: agent
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install cargo-zigbuild
+      - run: |
+          gh release create "$GITHUB_REF_NAME" --generate-notes || true
+          for t in armv7-unknown-linux-musleabihf aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
+            rustup target add "$t"
+            cargo zigbuild --release --target "$t"
+            cp "target/$t/release/barta-agent" "barta-agent-$t"
+            sha256sum "barta-agent-$t" > "barta-agent-$t.sha256"
+            gh release upload "$GITHUB_REF_NAME" "barta-agent-$t" "barta-agent-$t.sha256" --clobber
+          done
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -75,6 +75,7 @@ export class Hub extends DurableObject {
     if (path === "/" && req.method === "POST") return this.sns(req, raw, body);
     const authed = await this.keyOk(req, body);
     if (path === "/v3/sms/send" && req.method === "POST") return this.smtp2go(authed, body);
+    if (path === "/sms/json" && req.method === "POST") return this.vonage(authed, body);
     const twilio = path.match(/^\/2010-04-01\/Accounts\/([^/]+)\/Messages(?:\/([^/]+))?\.json$/);
     if (twilio) return authed ? this.twilio(req.method, twilio[1], twilio[2], body) : twilioError(401, 20003, "Authenticate");
     const telnyx = path.match(/^\/v2\/messages(?:\/([^/]+))?$/);
@@ -84,11 +85,12 @@ export class Hub extends DurableObject {
     return fail(404, "not found");
   }
 
-  // any of: X-Smtp2go-Api-Key, api_key in body, Bearer, Basic (password = key)
+  // any of: X-Smtp2go-Api-Key, api_secret or api_key in body, Bearer, Basic (password = key)
   async keyOk(req, body) {
     const auth = req.headers.get("authorization") ?? "";
     const key =
       req.headers.get("x-smtp2go-api-key") ??
+      body?.api_secret ??
       body?.api_key ??
       (auth.startsWith("Bearer ") ? auth.slice(7) : auth.startsWith("Basic ") ? basicPassword(auth.slice(6)) : null);
     return !!key && this.sql.exec("SELECT 1 FROM keys WHERE hash = ?", await sha256(key)).toArray().length > 0;
@@ -365,6 +367,16 @@ export class Hub extends DurableObject {
     const r = this.queue([body.PhoneNumber], body.Message);
     if (r.error) return snsFault(r.status === 429 ? 429 : 400, r.status === 429 ? "Throttling" : "InvalidParameter", r.error);
     return snsXml(200, `<PublishResponse xmlns="${SNS_NS}"><PublishResult><MessageId>${r.id}</MessageId></PublishResult><ResponseMetadata><RequestId>${crypto.randomUUID()}</RequestId></ResponseMetadata></PublishResponse>`);
+  }
+
+  // Vonage SMS API: always HTTP 200, the status field carries errors; api_secret = barta key
+  vonage(authed, body) {
+    const reply = (msg) => Response.json({ "message-count": "1", messages: [msg] });
+    if (!authed) return reply({ status: "4", "error-text": "Bad Credentials" });
+    const to = /^\d/.test(body?.to ?? "") ? `+${body.to}` : body?.to;
+    const r = this.queue([to], body?.text, { id: random(9).toUpperCase() });
+    if (r.error) return reply({ status: r.status === 429 ? "1" : "3", "error-text": r.error });
+    return reply({ to: body.to, "message-id": r.id, status: "0", "remaining-balance": "0", "message-price": "0", network: "" });
   }
 
   // SMTP2GO POST /v3/sms/send

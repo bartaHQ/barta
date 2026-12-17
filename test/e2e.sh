@@ -92,6 +92,18 @@ AWS_ENDPOINT_URL_SNS="$H" AWS_REGION=ap-southeast-2 AWS_ACCESS_KEY_ID=$(echo "$K
   new SNSClient({}).send(new PublishCommand({ PhoneNumber: "+64211234572", Message: "x" }))
     .then(() => process.exit(1), (e) => process.exit(e.name === "SignatureDoesNotMatch" ? 0 : 1));
 '
+echo "vonage sdk (restHost)"
+(cd "$T" && npm install --silent --no-save @vonage/server-sdk >/dev/null 2>&1)
+# the sdk itself trips a node deprecation warning
+NODE_NO_WARNINGS=1 node -e '
+  const { Vonage } = require("@vonage/server-sdk");
+  const vonage = new Vonage({ apiKey: "barta", apiSecret: process.env.KEY }, { restHost: process.env.H });
+  vonage.sms.send({ to: "64211234573", from: "barta", text: "hi from vonage" })
+    .then((r) => require("fs").writeFileSync(process.env.T + "/vonage", r.messages[0]["message-id"] ?? r.messages[0].messageId))
+    .catch((e) => { console.error(e.message); process.exit(1); });
+'
+sleep 3
+curl -sf -u "barta:$KEY" $H/api/3rdparty/v1/messages/"$(cat "$T/vonage")" | jq -e '.state == "Sent" and .recipients[0].phoneNumber == "+64211234573"' >/dev/null
 echo "admin"
 curl -sf -H "$ADMIN" $H/admin/devices | jq -e '.[0].online and (.[0].caps.caps | index("sms"))' >/dev/null
 curl -sf $H/admin | grep -q "ADMIN_TOKEN"

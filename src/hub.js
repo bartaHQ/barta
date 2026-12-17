@@ -10,7 +10,7 @@ const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart
 const random = (bytes = 32) => hex(crypto.getRandomValues(new Uint8Array(bytes)));
 const sha256 = async (s) => hex(await crypto.subtle.digest("SHA-256", enc(s)));
 const hmac = async (key, data, hash = "SHA-256") =>
-  crypto.subtle.sign("HMAC", await crypto.subtle.importKey("raw", enc(key), { name: "HMAC", hash }, false, ["sign"]), enc(data));
+  crypto.subtle.sign("HMAC", await crypto.subtle.importKey("raw", typeof key === "string" ? enc(key) : key, { name: "HMAC", hash }, false, ["sign"]), enc(data));
 const base64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
 const rfc2822 = (ms) => ms && new Date(ms).toUTCString().replace("GMT", "+0000");
 const TWILIO_STATUS = { Pending: "queued", Processed: "sending", Sent: "sent", Delivered: "delivered", Failed: "failed" };
@@ -22,14 +22,17 @@ const segments = (text) => {
   const [single, multi] = /^[\x20-\x7e\n\r]*$/.test(text) ? [160, 153] : [70, 67];
   return String(text.length <= single ? 1 : Math.ceil(text.length / multi));
 };
-const parseBody = async (req) => {
-  const text = await req.text();
+const parseBody = (text, type) => {
   try {
-    return (req.headers.get("content-type") ?? "").includes("form") ? Object.fromEntries(new URLSearchParams(text)) : JSON.parse(text);
+    return (type ?? "").includes("form") ? Object.fromEntries(new URLSearchParams(text)) : JSON.parse(text);
   } catch {
     return null;
   }
 };
+const SNS_NS = "http://sns.amazonaws.com/doc/2010-03-31/";
+const snsXml = (status, inner) => new Response(`<?xml version="1.0"?>\n${inner}`, { status, headers: { "content-type": "text/xml" } });
+const snsFault = (status, code, message) =>
+  snsXml(status, `<ErrorResponse xmlns="${SNS_NS}"><Error><Type>Sender</Type><Code>${code}</Code><Message>${message}</Message></Error><RequestId>${crypto.randomUUID()}</RequestId></ErrorResponse>`);
 const iso = (ms) => ms && new Date(ms).toISOString();
 const fail = (status, message) => Response.json({ code: status, message }, { status });
 const basicPassword = (b64) => {
@@ -67,7 +70,9 @@ export class Hub extends DurableObject {
     if (path === "/3rdparty/v1/health") return Response.json({ status: "pass", version: "0.1.0", checks: {} });
     if (path.startsWith("/admin/")) return this.admin(req, path.split("/").slice(2), url);
 
-    const body = req.method === "POST" ? await parseBody(req) : null;
+    const raw = req.method === "POST" ? await req.text() : "";
+    const body = parseBody(raw, req.headers.get("content-type"));
+    if (path === "/" && req.method === "POST") return this.sns(req, raw, body);
     const authed = await this.keyOk(req, body);
     if (path === "/v3/sms/send" && req.method === "POST") return this.smtp2go(authed, body);
     const twilio = path.match(/^\/2010-04-01\/Accounts\/([^/]+)\/Messages(?:\/([^/]+))?\.json$/);
@@ -98,7 +103,8 @@ export class Hub extends DurableObject {
       const key = `bk_${random()}`;
       const { name = "" } = await req.json().catch(() => ({}));
       this.sql.exec("INSERT INTO keys VALUES (?, ?, ?, ?)", key.slice(3, 11), await sha256(key), name, Date.now());
-      return Response.json({ id: key.slice(3, 11), key });
+      const id = key.slice(3, 11);
+      return Response.json({ id, key, aws: { accessKeyId: `BK${id}`, secretAccessKey: await this.awsSecret(id) } });
     }
     if (route === "GET keys") return Response.json(this.sql.exec("SELECT id, name, created FROM keys").toArray());
     if (route === "GET devices")
@@ -329,6 +335,36 @@ export class Hub extends DurableObject {
       completed_at: null,
       errors: r.error ? [{ code: "40300", title: "Send failed", detail: r.error }] : [],
     };
+  }
+
+  // SigV4 needs the secret server-side, so derive it from ADMIN_TOKEN instead of storing it
+  async awsSecret(id) {
+    return hex(await hmac(this.env.ADMIN_TOKEN, `sns:${id}`));
+  }
+
+  // AWS SNS Publish (query protocol, SigV4); apps switch with AWS_ENDPOINT_URL_SNS alone
+  async sns(req, raw, body) {
+    const auth = (req.headers.get("authorization") ?? "").match(
+      /^AWS4-HMAC-SHA256 Credential=BK([0-9a-f]{8})\/(\d{8})\/([a-z0-9-]+)\/sns\/aws4_request, ?SignedHeaders=([a-z0-9;-]+), ?Signature=([0-9a-f]{64})$/,
+    );
+    const amzDate = req.headers.get("x-amz-date") ?? "";
+    const at = Date.parse(amzDate.replace(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/, "$1-$2-$3T$4:$5:$6Z"));
+    if (!auth || !(Math.abs(at - Date.now()) < 900_000) || !this.sql.exec("SELECT 1 FROM keys WHERE id = ?", auth[1]).toArray().length)
+      return snsFault(403, "InvalidClientTokenId", "The security token included in the request is invalid.");
+
+    const [, id, date, region, signedHeaders, signature] = auth;
+    const headers = signedHeaders.split(";").map((h) => `${h}:${(req.headers.get(h) ?? "").trim().replace(/\s+/g, " ")}\n`).join("");
+    const canonical = ["POST", new URL(req.url).pathname, "", headers, signedHeaders, await sha256(raw)].join("\n");
+    const scope = `${date}/${region}/sns/aws4_request`;
+    let key = enc(`AWS4${await this.awsSecret(id)}`);
+    for (const part of [date, region, "sns", "aws4_request"]) key = await hmac(key, part);
+    const expected = hex(await hmac(key, ["AWS4-HMAC-SHA256", amzDate, scope, await sha256(canonical)].join("\n")));
+    if (!crypto.subtle.timingSafeEqual(enc(expected), enc(signature))) return snsFault(403, "SignatureDoesNotMatch", "The request signature does not match.");
+
+    if (body?.Action !== "Publish" || !body.PhoneNumber) return snsFault(400, "InvalidParameter", "only Publish to a PhoneNumber is supported");
+    const r = this.queue([body.PhoneNumber], body.Message);
+    if (r.error) return snsFault(r.status === 429 ? 429 : 400, r.status === 429 ? "Throttling" : "InvalidParameter", r.error);
+    return snsXml(200, `<PublishResponse xmlns="${SNS_NS}"><PublishResult><MessageId>${r.id}</MessageId></PublishResult><ResponseMetadata><RequestId>${crypto.randomUUID()}</RequestId></ResponseMetadata></PublishResponse>`);
   }
 
   // SMTP2GO POST /v3/sms/send

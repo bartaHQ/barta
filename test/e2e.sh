@@ -15,7 +15,8 @@ trap 'kill $DEV $AGENT 2>/dev/null; rm -rf "$T"' EXIT
 until curl -sf $H/3rdparty/v1/health >/dev/null; do sleep 1; done
 
 CODE=$(curl -sf -X POST -H "$ADMIN" $H/admin/pairings | jq -r .code)
-KEY=$(curl -sf -X POST -H "$ADMIN" $H/admin/keys | jq -r .key)
+KEYS=$(curl -sf -X POST -H "$ADMIN" $H/admin/keys)
+KEY=$(echo "$KEYS" | jq -r .key)
 export BARTA_CONFIG="$T/barta.json" BARTA_GSMCTL="$PWD/test/fake-gsmctl.sh" FAKE_LOG="$T/gsmctl.log"
 agent/target/release/barta-agent pair ws://localhost:8799/agent "$CODE"
 agent/target/release/barta-agent &
@@ -76,6 +77,21 @@ TELNYX_BASE_URL="$H/v2" TELNYX_API_KEY="$KEY" node -e '
   })().catch((e) => { console.error(e.message); process.exit(1); });
 '
 
+echo "aws sns sdk (env only)"
+(cd "$T" && npm install --silent --no-save @aws-sdk/client-sns >/dev/null 2>&1)
+AWS_ENDPOINT_URL_SNS="$H" AWS_REGION=ap-southeast-2 AWS_ACCESS_KEY_ID=$(echo "$KEYS" | jq -r .aws.accessKeyId) AWS_SECRET_ACCESS_KEY=$(echo "$KEYS" | jq -r .aws.secretAccessKey) node -e '
+  const { SNSClient, PublishCommand } = require("@aws-sdk/client-sns");
+  new SNSClient({}).send(new PublishCommand({ PhoneNumber: "+64211234572", Message: "hi from sns" }))
+    .then((r) => require("fs").writeFileSync(process.env.T + "/sns", r.MessageId))
+    .catch((e) => { console.error(e.name, e.message); process.exit(1); });
+'
+sleep 3
+curl -sf -u "barta:$KEY" $H/api/3rdparty/v1/messages/"$(cat "$T/sns")" | jq -e '.state == "Sent"' >/dev/null
+AWS_ENDPOINT_URL_SNS="$H" AWS_REGION=ap-southeast-2 AWS_ACCESS_KEY_ID=$(echo "$KEYS" | jq -r .aws.accessKeyId) AWS_SECRET_ACCESS_KEY=wrong node -e '
+  const { SNSClient, PublishCommand } = require("@aws-sdk/client-sns");
+  new SNSClient({}).send(new PublishCommand({ PhoneNumber: "+64211234572", Message: "x" }))
+    .then(() => process.exit(1), (e) => process.exit(e.name === "SignatureDoesNotMatch" ? 0 : 1));
+'
 echo "admin"
 curl -sf -H "$ADMIN" $H/admin/devices | jq -e '.[0].online and (.[0].caps.caps | index("sms"))' >/dev/null
 curl -sf $H/admin | grep -q "ADMIN_TOKEN"

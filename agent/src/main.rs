@@ -94,7 +94,7 @@ fn pair(url: &str, code: &str, config: &str) -> Res<String> {
 
 fn run(url: &str, token: &str, done: &mut VecDeque<String>) -> Res {
     let mut ws = connect(url, "authorization", &format!("Bearer {token}"))?;
-    ws.send(Message::text(json!({ "t": "hello", "v": 1, "caps": ["sms"] }).to_string()))?;
+    ws.send(Message::text(hello().to_string()))?;
     let mut forwarded: HashSet<String> = HashSet::new();
     let (mut last_rx, mut last_ping, mut last_poll) = (Instant::now(), Instant::now(), Instant::now() - TICK);
 
@@ -125,6 +125,14 @@ fn run(url: &str, token: &str, done: &mut VecDeque<String>) -> Res {
             last_poll = Instant::now();
         }
     }
+}
+
+// firmware lets the hub flag vulnerable routers; caps tell it what else the device can do later
+fn hello() -> Value {
+    let fw = fs::read_to_string("/etc/version").unwrap_or_default();
+    let tailscale = ["tailscale", "/usr/local/usr/sbin/tailscale"].iter().any(|b| Command::new(b).arg("version").output().is_ok());
+    let caps: Vec<&str> = if tailscale { vec!["sms", "tailscale"] } else { vec!["sms"] };
+    json!({ "t": "hello", "v": 1, "caps": caps, "fw": fw.trim() })
 }
 
 fn handle(ws: &mut Ws, text: &str, done: &mut VecDeque<String>, forwarded: &mut HashSet<String>) -> Res {

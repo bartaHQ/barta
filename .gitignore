@@ -17,3 +17,5 @@ node_modules/
 .wrangler/
 .dev.vars
 agent/target/
+_reference/research/w7-remote-admin-recovery.md
+_reference/research/w8-twilio-compat.md

@@ -64,7 +64,7 @@ All need `Authorization: Bearer $ADMIN_TOKEN`.
 - Each SIM has a daily cap (`DAILY_LIMIT`, default 500).
 - Keep the TRB140 on firmware 7.24.3 or newer, with WebUI and SSH off on WAN.
 
-More in [docs/architecture.md](docs/architecture.md).
+More in [docs/architecture.md](docs/architecture.md). Router hardening and recovery: [docs/trb140.md](docs/trb140.md).
 
 ## Coming next
 

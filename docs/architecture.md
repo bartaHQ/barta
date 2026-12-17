@@ -22,7 +22,8 @@ your app ──HTTPS──▶ Cloudflare Worker ──▶ Hub (Durable Object, S
 
 - **Native API = SMSGate's 3rd-party API.** Its client libraries (Go, JS, PHP, Python, Rust) work as-is. Base: `/api/3rdparty/v1` or `/3rdparty/v1`.
 - **SMTP2GO compat.** `POST /v3/sms/send`. Swap the base URL and key. Nothing else changes.
-- Next, in order: Twilio, Telnyx, AWS SNS, Vonage.
+- **Twilio compat.** Messages create and fetch, signed status callbacks. Official SDKs need one line to change host.
+- Next, in order: Telnyx, AWS SNS, Vonage.
 
 ## Device link
 

@@ -32,6 +32,30 @@ curl https://<your-worker>/v3/sms/send \
   -d '{"destination":["+64211234567"],"content":"Your code is 1234"}'
 ```
 
+**Already on Twilio?** Keep the official SDK. Use any Account SID that starts with `AC`, your barta key as the auth token, and add one line:
+
+```js
+const client = require("twilio")("ACbarta", KEY);
+client.api.baseUrl = "https://<your-worker>"; // Node
+```
+
+```python
+client = Client("ACbarta", KEY)
+client.api.base_url = "https://<your-worker>"  # Python
+```
+
+```php
+// PHP: the base URL is protected, so swap the HTTP client
+class Barta extends \Twilio\Http\CurlClient {
+    public function request(string $method, string $url, ...$rest): \Twilio\Http\Response {
+        return parent::request($method, str_replace('https://api.twilio.com', 'https://<your-worker>', $url), ...$rest);
+    }
+}
+$client = new \Twilio\Rest\Client('ACbarta', $key, null, null, new Barta());
+```
+
+Sending and fetching messages work. Status callbacks carry `X-Twilio-Signature`; validate them with `WEBHOOK_SIGNING_KEY` as the auth token. `From` is ignored, since the SIM decides.
+
 **New app?** Use the SMSGate API, so any [SMSGate client library](https://docs.sms-gate.app/integration/client-libraries/) works. Base URL `https://<your-worker>/api/3rdparty/v1`, Basic auth with any username and your key as the password.
 
 ```sh
@@ -68,7 +92,7 @@ More in [docs/architecture.md](docs/architecture.md). Router hardening and recov
 
 ## Coming next
 
-Twilio, Telnyx, AWS SNS and Vonage compatible endpoints. More routers: Linux + ModemManager, Android, MikroTik, GL.iNet.
+Telnyx, AWS SNS and Vonage compatible endpoints. More routers: Linux + ModemManager, Android, MikroTik, GL.iNet.
 
 ## Develop
 

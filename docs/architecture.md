@@ -6,7 +6,7 @@ baRTA (relay Text Anywhere) turns a SIM in your own hardware into an SMS API.
 your app ──HTTPS──▶ Cloudflare Worker ──▶ Hub (Durable Object, SQLite)
   SMSGate API                                  ▲
   SMTP2GO API                                  │ WSS, dialled OUT by the device
-  (Twilio, Telnyx, SNS, Vonage next)           │
+  Twilio API (Telnyx, SNS, Vonage next)        │
                                          barta-agent (on the TRB140)
                                                │
                                              gsmctl ──▶ SIM

@@ -8,8 +8,25 @@ const enc = (s) => new TextEncoder().encode(s);
 const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 const random = (bytes = 32) => hex(crypto.getRandomValues(new Uint8Array(bytes)));
 const sha256 = async (s) => hex(await crypto.subtle.digest("SHA-256", enc(s)));
-const hmac = async (key, data) =>
-  hex(await crypto.subtle.sign("HMAC", await crypto.subtle.importKey("raw", enc(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]), enc(data)));
+const hmac = async (key, data, hash = "SHA-256") =>
+  crypto.subtle.sign("HMAC", await crypto.subtle.importKey("raw", enc(key), { name: "HMAC", hash }, false, ["sign"]), enc(data));
+const base64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const rfc2822 = (ms) => ms && new Date(ms).toUTCString().replace("GMT", "+0000");
+const TWILIO_STATUS = { Pending: "queued", Processed: "sending", Sent: "sent", Delivered: "delivered", Failed: "failed" };
+const twilioError = (status, code, message) => Response.json({ code, message, more_info: `https://www.twilio.com/docs/errors/${code}`, status }, { status });
+// rough GSM-7 / UCS-2 segment count
+const segments = (text) => {
+  const [single, multi] = /^[\x20-\x7e\n\r]*$/.test(text) ? [160, 153] : [70, 67];
+  return String(text.length <= single ? 1 : Math.ceil(text.length / multi));
+};
+const parseBody = async (req) => {
+  const text = await req.text();
+  try {
+    return (req.headers.get("content-type") ?? "").includes("form") ? Object.fromEntries(new URLSearchParams(text)) : JSON.parse(text);
+  } catch {
+    return null;
+  }
+};
 const iso = (ms) => ms && new Date(ms).toISOString();
 const fail = (status, message) => Response.json({ code: status, message }, { status });
 const basicPassword = (b64) => {
@@ -32,6 +49,7 @@ export class Hub extends DurableObject {
       CREATE INDEX IF NOT EXISTS sms_device ON sms(device, state);
       CREATE TABLE IF NOT EXISTS inbox(id TEXT PRIMARY KEY, device TEXT, sender TEXT, body TEXT, received INTEGER);
       CREATE TABLE IF NOT EXISTS webhooks(id TEXT PRIMARY KEY, url TEXT, event TEXT);
+      CREATE TABLE IF NOT EXISTS callbacks(id TEXT PRIMARY KEY, url TEXT, account TEXT);
     `);
     // keepalives are answered without waking the hub
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -45,9 +63,11 @@ export class Hub extends DurableObject {
     if (path === "/3rdparty/v1/health") return Response.json({ status: "pass", version: "0.1.0", checks: {} });
     if (path.startsWith("/admin/")) return this.admin(req, path.split("/").slice(2), url);
 
-    const body = req.method === "POST" ? await req.json().catch(() => null) : null;
+    const body = req.method === "POST" ? await parseBody(req) : null;
     const authed = await this.keyOk(req, body);
     if (path === "/v3/sms/send" && req.method === "POST") return this.smtp2go(authed, body);
+    const twilio = path.match(/^\/2010-04-01\/Accounts\/([^/]+)\/Messages(?:\/([^/]+))?\.json$/);
+    if (twilio) return authed ? this.twilio(req.method, twilio[1], twilio[2], body) : twilioError(401, 20003, "Authenticate");
     if (!authed) return fail(401, "unauthorized");
     if (path.startsWith("/3rdparty/v1/")) return this.smsgate(req.method, path.split("/").slice(3), body, url);
     return fail(404, "not found");
@@ -153,6 +173,7 @@ export class Hub extends DurableObject {
       this.sql.exec("UPDATE sms SET state = ?, error = ? WHERE id = ? AND phone = ? AND device = ?", state, m.error ?? null, m.id, m.to, device);
       const at = new Date().toISOString();
       this.notify(`sms:${m.t}`, device, { messageId: m.id, recipient: m.to, ...(m.t === "sent" ? { sentAt: at } : { reason: m.error, failedAt: at }) });
+      this.statusCallback(m.id, m.to, state);
     }
     if (m.t === "recv") {
       // ponytail: a lost ack means the agent resends and the inbox gets a duplicate
@@ -171,7 +192,7 @@ export class Hub extends DurableObject {
     for (const hook of this.sql.exec("SELECT id, url FROM webhooks WHERE event = ?", event).toArray()) {
       const body = JSON.stringify({ deviceId, event, id: random(8), webhookId: hook.id, payload });
       const ts = String(Math.floor(Date.now() / 1000));
-      const send = hmac(key, body + ts).then((sig) =>
+      const send = hmac(key, body + ts).then((sig) => hex(sig)).then((sig) =>
         fetch(hook.url, { method: "POST", headers: { "content-type": "application/json", "x-signature": sig, "x-timestamp": ts }, body }),
       );
       this.ctx.waitUntil(send.catch(() => {}));
@@ -211,6 +232,64 @@ export class Hub extends DurableObject {
       states: {},
       createdAt: iso(rows[0].created),
     };
+  }
+
+  // Twilio: create and fetch Messages; `From` is ignored, the SIM decides
+  twilio(method, account, sid, body) {
+    if (method === "POST" && !sid) {
+      if (!body?.Body) return twilioError(400, 21602, "Message body is required.");
+      if (!PHONE.test(body.To ?? "")) return twilioError(400, 21211, `The 'To' number ${body.To ?? ""} is not a valid phone number.`);
+      const id = `SM${random(16)}`;
+      const r = this.queue([body.To], body.Body, { id });
+      if (r.error) return twilioError(r.status, r.status === 429 ? 20429 : 21610, r.error);
+      if (/^(https:\/\/|http:\/\/localhost[:/])/.test(body.StatusCallback ?? "")) this.sql.exec("INSERT INTO callbacks VALUES (?, ?, ?)", id, body.StatusCallback, account);
+      return Response.json(this.twilioMessage(account, id), { status: 201 });
+    }
+    const msg = method === "GET" && sid && this.twilioMessage(account, sid);
+    return msg ? Response.json(msg) : twilioError(404, 20404, "The requested resource was not found");
+  }
+
+  twilioMessage(account, sid) {
+    const r = this.sql.exec("SELECT phone, body, state, error, created FROM sms WHERE id = ?", sid).toArray()[0];
+    if (!r) return null;
+    const uri = `/2010-04-01/Accounts/${account}/Messages/${sid}`;
+    return {
+      account_sid: account,
+      api_version: "2010-04-01",
+      body: r.body,
+      date_created: rfc2822(r.created),
+      date_sent: null,
+      date_updated: rfc2822(r.created),
+      direction: "outbound-api",
+      error_code: r.state === "Failed" ? 30008 : null,
+      error_message: r.error,
+      from: null,
+      messaging_service_sid: null,
+      num_media: "0",
+      num_segments: segments(r.body),
+      price: null,
+      price_unit: "USD",
+      sid,
+      status: TWILIO_STATUS[r.state],
+      subresource_uris: { media: `${uri}/Media.json` },
+      to: r.phone,
+      uri: `${uri}.json`,
+    };
+  }
+
+  // Twilio StatusCallback, signed like Twilio does, with WEBHOOK_SIGNING_KEY as the auth token
+  statusCallback(id, to, state) {
+    const key = this.env.WEBHOOK_SIGNING_KEY;
+    const cb = key && this.sql.exec("SELECT url, account FROM callbacks WHERE id = ?", id).toArray()[0];
+    if (!cb) return;
+    const status = TWILIO_STATUS[state];
+    const params = { AccountSid: cb.account, ApiVersion: "2010-04-01", From: "", MessageSid: id, MessageStatus: status, SmsSid: id, SmsStatus: status, To: to };
+    if (state === "Failed") params.ErrorCode = "30008";
+    const signed = cb.url + Object.keys(params).sort().map((k) => k + params[k]).join("");
+    const send = hmac(key, signed, "SHA-1").then((sig) =>
+      fetch(cb.url, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", "x-twilio-signature": base64(sig) }, body: new URLSearchParams(params) }),
+    );
+    this.ctx.waitUntil(send.catch(() => {}));
   }
 
   // SMTP2GO POST /v3/sms/send

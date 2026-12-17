@@ -36,6 +36,33 @@ curl -sf -u "barta:$KEY" $H/api/3rdparty/v1/messages/"$ID" | jq -e '.state == "F
 echo "inbound sms"
 curl -sf -u "barta:$KEY" $H/api/3rdparty/v1/inbox | jq -e '.[0].contentPreview == "Code 1234"' >/dev/null
 grep -q -- "-S -d 3" "$FAKE_LOG"
+echo "twilio sdk + signed status callback"
+(cd "$T" && npm install --silent --no-save twilio@5 >/dev/null 2>&1)
+export NODE_PATH="$T/node_modules" H KEY T
+node -e '
+  const twilio = require("twilio");
+  require("http").createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c)).on("end", () => {
+      const ok = twilio.validateRequest("whk", req.headers["x-twilio-signature"], "http://localhost:8798/cb", Object.fromEntries(new URLSearchParams(body)));
+      require("fs").writeFileSync(process.env.T + "/cb", ok ? "valid" : "invalid");
+      res.end();
+    });
+  }).listen(8798);
+  setTimeout(() => process.exit(), 15000);
+' &
+node -e '
+  const client = require("twilio")("ACbarta", process.env.KEY);
+  client.api.baseUrl = process.env.H;
+  (async () => {
+    const m = await client.messages.create({ to: "+64211234570", from: "+6400", body: "hi from twilio", statusCallback: "http://localhost:8798/cb" });
+    if (!/^SM[0-9a-f]{32}$/.test(m.sid)) throw new Error("bad sid " + m.sid);
+    await new Promise((r) => setTimeout(r, 3000));
+    const f = await client.messages(m.sid).fetch();
+    if (f.status !== "sent") throw new Error("status " + f.status);
+  })().catch((e) => { console.error(e.message); process.exit(1); });
+'
+grep -qx valid "$T/cb"
 echo "auth"
 [ "$(curl -s -o /dev/null -w '%{http_code}' -H 'X-Smtp2go-Api-Key: nope' -H "$JSON" -d '{}' $H/v3/sms/send)" = 401 ]
 [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST $H/admin/keys)" = 401 ]

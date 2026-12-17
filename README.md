@@ -11,16 +11,12 @@ Supported today: Teltonika TRB140 (and other RutOS devices with `gsmctl`).
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/bartaHQ/barta)
 
 1. Click **Deploy to Cloudflare**. Set `ADMIN_TOKEN` and `WEBHOOK_SIGNING_KEY` to long random strings.
-2. Make a pairing code:
-   ```sh
-   curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" https://<your-worker>/admin/pairings
-   ```
-3. Paste the `install` line it returns into the router (WebUI → System → Maintenance → CLI, or SSH).
-4. Make an API key:
-   ```sh
-   curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" https://<your-worker>/admin/keys
-   ```
+2. Open `https://<your-worker>/admin` and paste your `ADMIN_TOKEN`.
+3. Click **Pair a device**. Paste the `install` line it shows into the router over SSH.
+4. Click **New API key**.
 5. Point your app at `https://<your-worker>` with that key.
+
+Prefer curl? Every button is one call. See [Admin](#admin).
 
 ## Use it
 
@@ -72,6 +68,7 @@ Received SMS show up at `GET /api/3rdparty/v1/inbox` and in signed webhooks (`sm
 |---|---|
 | `POST /admin/pairings` | one-time device pairing code, valid 10 minutes |
 | `POST /admin/keys` · `GET /admin/keys` · `DELETE /admin/keys/<id>` | API keys |
+| `GET /admin/devices` | devices, firmware, online state |
 | `DELETE /admin/devices/<id>` | revoke a device and drop its link |
 
 All need `Authorization: Bearer $ADMIN_TOKEN`.

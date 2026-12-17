@@ -1,0 +1,84 @@
+# baRTA
+
+**relay Text Anywhere.** Send and receive SMS through a SIM in your own hardware.
+
+barta runs on the Cloudflare Workers free plan. A small agent on your 4G router dials out to it. Your apps call barta the way they already call SMTP2GO or SMSGate. No per-message fees, no sender registration, no open ports at home.
+
+Supported today: Teltonika TRB140 (and other RutOS devices with `gsmctl`).
+
+## Setup
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/bartaHQ/barta)
+
+1. Click **Deploy to Cloudflare**. Set `ADMIN_TOKEN` and `WEBHOOK_SIGNING_KEY` to long random strings.
+2. Make a pairing code:
+   ```sh
+   curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" https://<your-worker>/admin/pairings
+   ```
+3. Paste the `install` line it returns into the router (WebUI → System → Maintenance → CLI, or SSH).
+4. Make an API key:
+   ```sh
+   curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" https://<your-worker>/admin/keys
+   ```
+5. Point your app at `https://<your-worker>` with that key.
+
+## Use it
+
+**Already on SMTP2GO?** Change the base URL to `https://<your-worker>/v3` and the API key. That's it.
+
+```sh
+curl https://<your-worker>/v3/sms/send \
+  -H "X-Smtp2go-Api-Key: $KEY" -H "content-type: application/json" \
+  -d '{"destination":["+64211234567"],"content":"Your code is 1234"}'
+```
+
+**New app?** Use the SMSGate API, so any [SMSGate client library](https://docs.sms-gate.app/integration/client-libraries/) works. Base URL `https://<your-worker>/api/3rdparty/v1`, Basic auth with any username and your key as the password.
+
+```sh
+curl https://<your-worker>/api/3rdparty/v1/messages -u "barta:$KEY" \
+  -H "content-type: application/json" \
+  -d '{"phoneNumbers":["+64211234567"],"textMessage":{"text":"Hello"}}'
+```
+
+Received SMS show up at `GET /api/3rdparty/v1/inbox` and in signed webhooks (`sms:received`, `sms:sent`, `sms:failed`).
+
+## Admin
+
+| Call | Does |
+|---|---|
+| `POST /admin/pairings` | one-time device pairing code, valid 10 minutes |
+| `POST /admin/keys` · `GET /admin/keys` · `DELETE /admin/keys/<id>` | API keys |
+| `DELETE /admin/devices/<id>` | revoke a device and drop its link |
+
+All need `Authorization: Bearer $ADMIN_TOKEN`.
+
+## Updating
+
+- **Forked?** Press **Sync fork** on GitHub. Cloudflare redeploys on its own.
+- **Used the Deploy button?** Your copy has no link back here. Run `git pull https://github.com/bartaHQ/barta main` in it and push.
+
+## Security
+
+- The router only dials out. Nothing to open, forward or VLAN.
+- Keys and device tokens are stored as SHA-256 hashes. Revoking is one call.
+- Each SIM has a daily cap (`DAILY_LIMIT`, default 500).
+- Keep the TRB140 on firmware 7.24.3 or newer, with WebUI and SSH off on WAN.
+
+More in [docs/architecture.md](docs/architecture.md).
+
+## Coming next
+
+Twilio, Telnyx, AWS SNS and Vonage compatible endpoints. More routers: Linux + ModemManager, Android, MikroTik, GL.iNet.
+
+## Develop
+
+```sh
+npm install
+sh test/e2e.sh   # local hub + real agent + fake gsmctl
+```
+
+Agent builds: `cd agent && cargo zigbuild --release --target armv7-unknown-linux-musleabihf`.
+
+## License
+
+[AGPL-3.0](LICENSE)

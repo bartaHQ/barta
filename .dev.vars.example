@@ -1,0 +1,4 @@
+# Admin token: creates API keys and pairing codes. Use a long random string.
+ADMIN_TOKEN=
+# Signs outgoing webhooks (X-Signature). Use a long random string.
+WEBHOOK_SIGNING_KEY=

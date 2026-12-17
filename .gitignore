@@ -13,3 +13,7 @@ _reference/research/w5-market-share.md
 _reference/research/w6-wire-specs.md
 _reference/research/smsgate-openapi.json
 _reference/research/smtp2go-send-sms.md
+node_modules/
+.wrangler/
+.dev.vars
+agent/target/

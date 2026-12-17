@@ -1,0 +1,265 @@
+import { DurableObject } from "cloudflare:workers";
+import installSh from "./install.sh";
+
+const PHONE = /^\+?[0-9]{3,15}$/;
+const DAY = 86_400_000;
+const STATES = ["Pending", "Processed", "Sent", "Delivered"];
+const enc = (s) => new TextEncoder().encode(s);
+const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+const random = (bytes = 32) => hex(crypto.getRandomValues(new Uint8Array(bytes)));
+const sha256 = async (s) => hex(await crypto.subtle.digest("SHA-256", enc(s)));
+const hmac = async (key, data) =>
+  hex(await crypto.subtle.sign("HMAC", await crypto.subtle.importKey("raw", enc(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]), enc(data)));
+const iso = (ms) => ms && new Date(ms).toISOString();
+const fail = (status, message) => Response.json({ code: status, message }, { status });
+const basicPassword = (b64) => {
+  try {
+    return atob(b64).split(":").slice(1).join(":");
+  } catch {
+    return null;
+  }
+};
+
+export class Hub extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS keys(id TEXT PRIMARY KEY, hash TEXT UNIQUE, name TEXT, created INTEGER);
+      CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT, hash TEXT UNIQUE, caps TEXT, last_seen INTEGER, created INTEGER);
+      CREATE TABLE IF NOT EXISTS pairings(hash TEXT PRIMARY KEY, expires INTEGER);
+      CREATE TABLE IF NOT EXISTS sms(id TEXT, phone TEXT, device TEXT, body TEXT, state TEXT, error TEXT, created INTEGER, expires INTEGER, PRIMARY KEY(id, phone));
+      CREATE INDEX IF NOT EXISTS sms_device ON sms(device, state);
+      CREATE TABLE IF NOT EXISTS inbox(id TEXT PRIMARY KEY, device TEXT, sender TEXT, body TEXT, received INTEGER);
+      CREATE TABLE IF NOT EXISTS webhooks(id TEXT PRIMARY KEY, url TEXT, event TEXT);
+    `);
+    // keepalives are answered without waking the hub
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+
+  async fetch(req) {
+    const url = new URL(req.url);
+    const path = url.pathname.replace(/^\/api(?=\/3rdparty\/)/, "");
+    if (path === "/agent") return this.agent(req);
+    if (path === "/install.sh") return this.installScript(url);
+    if (path === "/3rdparty/v1/health") return Response.json({ status: "pass", version: "0.1.0", checks: {} });
+    if (path.startsWith("/admin/")) return this.admin(req, path.split("/").slice(2), url);
+
+    const body = req.method === "POST" ? await req.json().catch(() => null) : null;
+    const authed = await this.keyOk(req, body);
+    if (path === "/v3/sms/send" && req.method === "POST") return this.smtp2go(authed, body);
+    if (!authed) return fail(401, "unauthorized");
+    if (path.startsWith("/3rdparty/v1/")) return this.smsgate(req.method, path.split("/").slice(3), body, url);
+    return fail(404, "not found");
+  }
+
+  // any of: X-Smtp2go-Api-Key, api_key in body, Bearer, Basic (password = key)
+  async keyOk(req, body) {
+    const auth = req.headers.get("authorization") ?? "";
+    const key =
+      req.headers.get("x-smtp2go-api-key") ??
+      body?.api_key ??
+      (auth.startsWith("Bearer ") ? auth.slice(7) : auth.startsWith("Basic ") ? basicPassword(auth.slice(6)) : null);
+    return !!key && this.sql.exec("SELECT 1 FROM keys WHERE hash = ?", await sha256(key)).toArray().length > 0;
+  }
+
+  async admin(req, [what, id], url) {
+    const given = req.headers.get("authorization") ?? "";
+    if (!this.env.ADMIN_TOKEN || (await sha256(given)) !== (await sha256(`Bearer ${this.env.ADMIN_TOKEN}`))) return fail(401, "unauthorized");
+    const route = `${req.method} ${what}`;
+
+    if (route === "POST keys") {
+      const key = `bk_${random()}`;
+      const { name = "" } = await req.json().catch(() => ({}));
+      this.sql.exec("INSERT INTO keys VALUES (?, ?, ?, ?)", key.slice(3, 11), await sha256(key), name, Date.now());
+      return Response.json({ id: key.slice(3, 11), key });
+    }
+    if (route === "GET keys") return Response.json(this.sql.exec("SELECT id, name, created FROM keys").toArray());
+    if (route === "DELETE keys") this.sql.exec("DELETE FROM keys WHERE id = ?", id);
+
+    if (route === "POST pairings") {
+      const code = random(12);
+      this.sql.exec("DELETE FROM pairings WHERE expires < ?", Date.now());
+      this.sql.exec("INSERT INTO pairings VALUES (?, ?)", await sha256(code), Date.now() + 600_000);
+      return Response.json({ code, install: `wget -qO- https://${url.host}/install.sh | sh -s ${code}` });
+    }
+    if (route === "DELETE devices") {
+      this.sql.exec("DELETE FROM devices WHERE id = ?", id);
+      for (const ws of this.ctx.getWebSockets(id)) ws.close(1008, "revoked");
+    }
+    return route.startsWith("DELETE") ? new Response(null, { status: 204 }) : fail(404, "not found");
+  }
+
+  installScript(url) {
+    const script = installSh.replaceAll("{{HOST}}", url.host).replaceAll("{{RELEASES}}", this.env.RELEASES);
+    return new Response(script, { headers: { "content-type": "text/plain" } });
+  }
+
+  // the device dials out; we never reach in
+  async agent(req) {
+    if (req.headers.get("upgrade") !== "websocket") return fail(426, "websocket expected");
+    const pairCode = req.headers.get("x-pair-code");
+    let id;
+    let token;
+    if (pairCode) {
+      const ok = this.sql.exec("DELETE FROM pairings WHERE hash = ? AND expires > ? RETURNING 1", await sha256(pairCode), Date.now()).toArray().length;
+      if (!ok) return fail(401, "bad or expired pairing code");
+      id = random(8);
+      token = `bd_${random()}`;
+      const name = req.headers.get("x-device-name") || id;
+      this.sql.exec("INSERT INTO devices (id, name, hash, created) VALUES (?, ?, ?, ?)", id, name, await sha256(token), Date.now());
+    } else {
+      const auth = req.headers.get("authorization") ?? "";
+      id = auth.startsWith("Bearer ") && this.sql.exec("SELECT id FROM devices WHERE hash = ?", await sha256(auth.slice(7))).toArray()[0]?.id;
+      if (!id) return fail(401, "unauthorized");
+    }
+
+    for (const old of this.ctx.getWebSockets(id)) old.close(1000, "replaced");
+    const [client, server] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(server, [id]);
+    if (token) server.send(JSON.stringify({ t: "paired", id, token }));
+    this.seen(id);
+    // resend what was in flight when the link dropped; the agent dedupes
+    this.sql.exec("UPDATE sms SET state = 'Pending' WHERE device = ? AND state = 'Processed'", id);
+    this.push(id);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  seen(id) {
+    this.sql.exec("UPDATE devices SET last_seen = ? WHERE id = ?", Date.now(), id);
+  }
+
+  // sends everything pending to the device, if it is online
+  push(device) {
+    const ws = this.ctx.getWebSockets(device)[0];
+    if (!ws) return;
+    this.sql.exec("UPDATE sms SET state = 'Failed', error = 'expired' WHERE device = ? AND state = 'Pending' AND expires <= ?", device, Date.now());
+    for (const r of this.sql.exec("UPDATE sms SET state = 'Processed' WHERE device = ? AND state = 'Pending' RETURNING id, phone, body", device).toArray())
+      ws.send(JSON.stringify({ t: "send", id: r.id, to: r.phone, text: r.body }));
+  }
+
+  async webSocketMessage(ws, raw) {
+    const [device] = this.ctx.getTags(ws);
+    let m;
+    try {
+      m = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    this.seen(device);
+    if (m.t === "hello") this.sql.exec("UPDATE devices SET caps = ? WHERE id = ?", JSON.stringify(m.caps ?? []), device);
+    if (m.t === "sent" || m.t === "failed") {
+      const state = m.t === "sent" ? "Sent" : "Failed";
+      this.sql.exec("UPDATE sms SET state = ?, error = ? WHERE id = ? AND phone = ? AND device = ?", state, m.error ?? null, m.id, m.to, device);
+      const at = new Date().toISOString();
+      this.notify(`sms:${m.t}`, device, { messageId: m.id, recipient: m.to, ...(m.t === "sent" ? { sentAt: at } : { reason: m.error, failedAt: at }) });
+    }
+    if (m.t === "recv") {
+      // ponytail: a lost ack means the agent resends and the inbox gets a duplicate
+      const id = random(8);
+      const at = Date.parse(m.at) || Date.now();
+      this.sql.exec("INSERT INTO inbox VALUES (?, ?, ?, ?, ?)", id, device, m.from, m.text, at);
+      ws.send(JSON.stringify({ t: "ack", ref: m.ref }));
+      this.notify("sms:received", device, { messageId: id, message: m.text, sender: m.from, receivedAt: iso(at) });
+    }
+  }
+
+  // SMSGate-style signed webhooks; ponytail: one attempt, add retries when someone misses events
+  notify(event, deviceId, payload) {
+    const key = this.env.WEBHOOK_SIGNING_KEY;
+    if (!key) return;
+    for (const hook of this.sql.exec("SELECT id, url FROM webhooks WHERE event = ?", event).toArray()) {
+      const body = JSON.stringify({ deviceId, event, id: random(8), webhookId: hook.id, payload });
+      const ts = String(Math.floor(Date.now() / 1000));
+      const send = hmac(key, body + ts).then((sig) =>
+        fetch(hook.url, { method: "POST", headers: { "content-type": "application/json", "x-signature": sig, "x-timestamp": ts }, body }),
+      );
+      this.ctx.waitUntil(send.catch(() => {}));
+    }
+  }
+
+  // shared by every API flavour; returns { error, status } or the message state
+  queue(phones, text, { id = random(10), deviceId, ttl } = {}) {
+    if (!Array.isArray(phones) || !phones.length || phones.length > 100 || !phones.every((p) => PHONE.test(p)))
+      return { status: 400, error: "1-100 phone numbers like +64211234567" };
+    if (typeof text !== "string" || !text.length || text.length > 1600) return { status: 400, error: "text must be 1-1600 characters" };
+
+    const device = this.sql.exec("SELECT id FROM devices WHERE id = ? OR ? IS NULL ORDER BY last_seen DESC LIMIT 1", deviceId ?? null, deviceId ?? null).toArray()[0]?.id;
+    if (!device) return { status: 503, error: "no device paired" };
+    // per-SIM cap: limits a leaked key and keeps carriers from banning the SIM
+    const today = this.sql.exec("SELECT count(*) AS n FROM sms WHERE device = ? AND created > ?", device, Date.now() - DAY).one().n;
+    if (today + phones.length > Number(this.env.DAILY_LIMIT || 500)) return { status: 429, error: "daily limit reached for this SIM" };
+    if (this.sql.exec("SELECT 1 FROM sms WHERE id = ?", id).toArray().length) return { status: 409, error: "message id exists" };
+
+    const now = Date.now();
+    for (const phone of phones) this.sql.exec("INSERT INTO sms VALUES (?, ?, ?, ?, 'Pending', NULL, ?, ?)", id, phone, device, text, now, ttl ? now + ttl * 1000 : null);
+    this.push(device);
+    return this.state(id);
+  }
+
+  state(id) {
+    const rows = this.sql.exec("SELECT phone, device, state, error, created FROM sms WHERE id = ?", id).toArray();
+    if (!rows.length) return null;
+    const live = rows.filter((r) => r.state !== "Failed").map((r) => STATES.indexOf(r.state));
+    return {
+      id,
+      deviceId: rows[0].device,
+      state: live.length ? STATES[Math.min(...live)] : "Failed",
+      isHashed: false,
+      isEncrypted: false,
+      recipients: rows.map((r) => ({ phoneNumber: r.phone, state: r.state, ...(r.error && { error: r.error }) })),
+      states: {},
+      createdAt: iso(rows[0].created),
+    };
+  }
+
+  // SMTP2GO POST /v3/sms/send
+  smtp2go(authed, body) {
+    const request_id = crypto.randomUUID();
+    // ponytail: error_code values are best guesses; `sender` is ignored, the SIM decides
+    const error = (status, error, error_code) => Response.json({ request_id, data: { error, error_code } }, { status });
+    if (!authed) return error(401, "Invalid API key", "E_ApiResponseCodes.API_KEY_INVALID");
+    const r = this.queue(body?.destination, body?.content);
+    if (r.error) return error(r.status === 429 ? 429 : 400, r.error, "E_ApiResponseCodes.NON_VALIDATING_IN_PAYLOAD");
+    return Response.json({ request_id, data: { statuses: { queued: r.recipients.length }, total_sent: r.recipients.length } });
+  }
+
+  // SMSGate 3rd-party API, the native API
+  smsgate(method, [what, id], body, url) {
+    const route = `${method} ${what}${id ? "/:id" : ""}`;
+    const limit = Math.min(Number(url.searchParams.get("limit")) || 50, 500);
+
+    if (route === "POST messages") {
+      const r = this.queue(body?.phoneNumbers, body?.textMessage?.text ?? body?.message, { id: body?.id, deviceId: body?.deviceId, ttl: body?.ttl });
+      return r.error ? fail(r.status, r.error) : Response.json(r, { status: 202 });
+    }
+    if (route === "GET messages/:id") {
+      const state = this.state(id);
+      return state ? Response.json(state) : fail(404, "not found");
+    }
+    if (route === "GET devices")
+      return Response.json(
+        this.sql.exec("SELECT id, name, created, last_seen FROM devices").toArray().map((d) => ({ id: d.id, name: d.name, createdAt: iso(d.created), lastSeen: iso(d.last_seen) })),
+      );
+    if (route === "GET inbox")
+      return Response.json(
+        this.sql
+          .exec("SELECT * FROM inbox ORDER BY received DESC LIMIT ?", limit)
+          .toArray()
+          .map((m) => ({ id: m.id, type: "SMS", sender: m.sender, contentPreview: m.body, createdAt: iso(m.received) })),
+      );
+    if (route === "GET webhooks") return Response.json(this.sql.exec("SELECT id, url, event FROM webhooks").toArray());
+    if (route === "POST webhooks") {
+      if (!this.env.WEBHOOK_SIGNING_KEY) return fail(503, "set WEBHOOK_SIGNING_KEY first");
+      if (!/^https:\/\//.test(body?.url ?? "") || !/^sms:(received|sent|failed)$/.test(body?.event ?? "")) return fail(400, "https url and event sms:received|sent|failed");
+      const hook = { id: body.id || random(8), url: body.url, event: body.event };
+      this.sql.exec("INSERT OR REPLACE INTO webhooks VALUES (?, ?, ?)", hook.id, hook.url, hook.event);
+      return Response.json(hook, { status: 201 });
+    }
+    if (route === "DELETE webhooks/:id") {
+      this.sql.exec("DELETE FROM webhooks WHERE id = ?", id);
+      return new Response(null, { status: 204 });
+    }
+    return fail(404, "not found");
+  }
+}

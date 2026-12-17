@@ -43,20 +43,32 @@ const basicPassword = (b64) => {
   }
 };
 
+// append-only: each entry runs once, in order; never edit one that has shipped
+const MIGRATIONS = [
+  `CREATE TABLE IF NOT EXISTS keys(id TEXT PRIMARY KEY, hash TEXT UNIQUE, name TEXT, created INTEGER);
+   CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT, hash TEXT UNIQUE, caps TEXT, last_seen INTEGER, created INTEGER);
+   CREATE TABLE IF NOT EXISTS pairings(hash TEXT PRIMARY KEY, expires INTEGER);
+   CREATE TABLE IF NOT EXISTS sms(id TEXT, phone TEXT, device TEXT, body TEXT, state TEXT, error TEXT, created INTEGER, expires INTEGER, PRIMARY KEY(id, phone));
+   CREATE INDEX IF NOT EXISTS sms_device ON sms(device, state);
+   CREATE TABLE IF NOT EXISTS inbox(id TEXT PRIMARY KEY, device TEXT, sender TEXT, body TEXT, received INTEGER);
+   CREATE TABLE IF NOT EXISTS webhooks(id TEXT PRIMARY KEY, url TEXT, event TEXT);
+   CREATE TABLE IF NOT EXISTS callbacks(id TEXT PRIMARY KEY, url TEXT, account TEXT);`,
+  `ALTER TABLE webhooks ADD COLUMN format TEXT NOT NULL DEFAULT 'smsgate';
+   ALTER TABLE webhooks ADD COLUMN account TEXT;`,
+];
+
 export class Hub extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
-    this.sql.exec(`
-      CREATE TABLE IF NOT EXISTS keys(id TEXT PRIMARY KEY, hash TEXT UNIQUE, name TEXT, created INTEGER);
-      CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT, hash TEXT UNIQUE, caps TEXT, last_seen INTEGER, created INTEGER);
-      CREATE TABLE IF NOT EXISTS pairings(hash TEXT PRIMARY KEY, expires INTEGER);
-      CREATE TABLE IF NOT EXISTS sms(id TEXT, phone TEXT, device TEXT, body TEXT, state TEXT, error TEXT, created INTEGER, expires INTEGER, PRIMARY KEY(id, phone));
-      CREATE INDEX IF NOT EXISTS sms_device ON sms(device, state);
-      CREATE TABLE IF NOT EXISTS inbox(id TEXT PRIMARY KEY, device TEXT, sender TEXT, body TEXT, received INTEGER);
-      CREATE TABLE IF NOT EXISTS webhooks(id TEXT PRIMARY KEY, url TEXT, event TEXT);
-      CREATE TABLE IF NOT EXISTS callbacks(id TEXT PRIMARY KEY, url TEXT, account TEXT);
-    `);
+    this.sql.exec("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)");
+    const done = Number(this.sql.exec("SELECT v FROM meta WHERE k = 'schema'").toArray()[0]?.v ?? 0);
+    ctx.storage.transactionSync(() =>
+      MIGRATIONS.slice(done).forEach((m, i) => {
+        this.sql.exec(m);
+        this.sql.exec("INSERT OR REPLACE INTO meta VALUES ('schema', ?)", String(done + i + 1));
+      }),
+    );
     // keepalives are answered without waking the hub
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
@@ -419,7 +431,7 @@ export class Hub extends DurableObject {
       if (!this.env.WEBHOOK_SIGNING_KEY) return fail(503, "set WEBHOOK_SIGNING_KEY first");
       if (!/^https:\/\//.test(body?.url ?? "") || !/^sms:(received|sent|failed)$/.test(body?.event ?? "")) return fail(400, "https url and event sms:received|sent|failed");
       const hook = { id: body.id || random(8), url: body.url, event: body.event };
-      this.sql.exec("INSERT OR REPLACE INTO webhooks VALUES (?, ?, ?)", hook.id, hook.url, hook.event);
+      this.sql.exec("INSERT OR REPLACE INTO webhooks (id, url, event) VALUES (?, ?, ?)", hook.id, hook.url, hook.event);
       return Response.json(hook, { status: 201 });
     }
     if (route === "DELETE webhooks/:id") {

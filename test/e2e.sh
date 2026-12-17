@@ -63,6 +63,9 @@ node -e '
   })().catch((e) => { console.error(e.message); process.exit(1); });
 '
 grep -qx valid "$T/cb"
+echo "admin"
+curl -sf -H "$ADMIN" $H/admin/devices | jq -e '.[0].online and (.[0].caps.caps | index("sms"))' >/dev/null
+curl -sf $H/admin | grep -q "ADMIN_TOKEN"
 echo "auth"
 [ "$(curl -s -o /dev/null -w '%{http_code}' -H 'X-Smtp2go-Api-Key: nope' -H "$JSON" -d '{}' $H/v3/sms/send)" = 401 ]
 [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST $H/admin/keys)" = 401 ]

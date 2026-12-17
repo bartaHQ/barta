@@ -1,0 +1,23 @@
+<!doctype html>
+<meta name="viewport" content="width=device-width">
+<title>barta admin</title>
+<style>
+  body { font: 16px system-ui; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }
+  input, button { font: inherit; padding: .5rem; margin: .2rem 0; }
+  pre { white-space: pre-wrap; word-break: break-all; background: #f2f2f2; padding: 1rem; }
+</style>
+<h1>baRTA</h1>
+<p><input id="token" type="password" placeholder="ADMIN_TOKEN" size="40" autocomplete="off"></p>
+<p>
+  <button onclick="call('pairings', 'POST')">Pair a device</button>
+  <button onclick="call('keys', 'POST')">New API key</button>
+  <button onclick="call('devices', 'GET')">Devices</button>
+  <button onclick="call('keys', 'GET')">Keys</button>
+</p>
+<pre id="out">Pair a device, paste its install line into the router over SSH, then make an API key.</pre>
+<script>
+  async function call(what, method) {
+    const res = await fetch("/admin/" + what, { method, headers: { authorization: "Bearer " + token.value } });
+    out.textContent = JSON.stringify(await res.json(), null, 2);
+  }
+</script>

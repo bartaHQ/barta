@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import installSh from "./install.sh";
+import adminHtml from "./admin.html";
 
 const PHONE = /^\+?[0-9]{3,15}$/;
 const DAY = 86_400_000;
@@ -60,6 +61,7 @@ export class Hub extends DurableObject {
     const path = url.pathname.replace(/^\/api(?=\/3rdparty\/)/, "");
     if (path === "/agent") return this.agent(req);
     if (path === "/install.sh") return this.installScript(url);
+    if (path === "/admin") return new Response(adminHtml, { headers: { "content-type": "text/html", "x-frame-options": "DENY" } });
     if (path === "/3rdparty/v1/health") return Response.json({ status: "pass", version: "0.1.0", checks: {} });
     if (path.startsWith("/admin/")) return this.admin(req, path.split("/").slice(2), url);
 
@@ -95,6 +97,10 @@ export class Hub extends DurableObject {
       return Response.json({ id: key.slice(3, 11), key });
     }
     if (route === "GET keys") return Response.json(this.sql.exec("SELECT id, name, created FROM keys").toArray());
+    if (route === "GET devices")
+      return Response.json(
+        this.sql.exec("SELECT id, name, caps, last_seen FROM devices").toArray().map((d) => ({ ...d, caps: JSON.parse(d.caps ?? "{}"), online: this.ctx.getWebSockets(d.id).length > 0 })),
+      );
     if (route === "DELETE keys") this.sql.exec("DELETE FROM keys WHERE id = ?", id);
 
     if (route === "POST pairings") {
@@ -167,7 +173,7 @@ export class Hub extends DurableObject {
       return;
     }
     this.seen(device);
-    if (m.t === "hello") this.sql.exec("UPDATE devices SET caps = ? WHERE id = ?", JSON.stringify(m.caps ?? []), device);
+    if (m.t === "hello") this.sql.exec("UPDATE devices SET caps = ? WHERE id = ?", JSON.stringify({ caps: m.caps ?? [], fw: m.fw ?? null }), device);
     if (m.t === "sent" || m.t === "failed") {
       const state = m.t === "sent" ? "Sent" : "Failed";
       this.sql.exec("UPDATE sms SET state = ?, error = ? WHERE id = ? AND phone = ? AND device = ?", state, m.error ?? null, m.id, m.to, device);

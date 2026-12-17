@@ -4,7 +4,7 @@
   "compatibility_date": "2026-12-01",
   "durable_objects": { "bindings": [{ "name": "HUB", "class_name": "Hub" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }],
-  "rules": [{ "type": "Text", "globs": ["**/*.sh"], "fallthrough": true }],
+  "rules": [{ "type": "Text", "globs": ["**/*.sh", "**/*.html"], "fallthrough": true }],
   "vars": {
     "DAILY_LIMIT": "500",
     "RELEASES": "bartaHQ/barta"

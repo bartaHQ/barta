@@ -39,9 +39,15 @@ start_service() {
 INIT
 chmod 755 /etc/init.d/barta
 /etc/init.d/barta enable
-# survive firmware upgrades that keep settings
-for f in "$BIN" /etc/barta.json /etc/init.d/barta /etc/rc.d/S99barta; do
+# survive firmware upgrades that keep settings: they keep these files but drop the boot link,
+# so rc.local (kept by default, runs every boot) re-enables the service
+for f in "$BIN" /etc/barta.json /etc/init.d/barta; do
   grep -qx "$f" /etc/sysupgrade.conf 2>/dev/null || echo "$f" >> /etc/sysupgrade.conf
 done
+if [ -f /etc/rc.local ] && ! grep -q init.d/barta /etc/rc.local; then
+  # cat > keeps the file's owner, so the WebUI's Custom Scripts page can still edit it
+  { grep -v '^exit 0' /etc/rc.local; echo '[ -x /etc/init.d/barta ] && /etc/init.d/barta enable && /etc/init.d/barta start'; echo 'exit 0'; } > /tmp/rc.local
+  cat /tmp/rc.local > /etc/rc.local && rm /tmp/rc.local
+fi
 /etc/init.d/barta restart
 echo "barta-agent running"

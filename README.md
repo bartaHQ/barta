@@ -61,7 +61,7 @@ TELNYX_BASE_URL=https://<your-worker>/v2
 TELNYX_API_KEY=<your barta key>
 ```
 
-Sending and retrieving messages work (checked with the Node SDK). Delivery webhooks aren't there yet.
+Sending and retrieving messages work (checked with the Node SDK). For events, see [Webhooks](#webhooks).
 
 **Already on AWS SNS?** No code change. Make a key and use its `aws` credentials:
 
@@ -83,7 +83,7 @@ new Vonage({ apiKey: "barta", apiSecret: KEY }, { restHost: "https://<your-worke
 new \Vonage\Client($credentials, ['base_rest_url' => 'https://<your-worker>']); // PHP
 ```
 
-Laravel's built-in SMS channel passes `config/vonage.php` to that client. Add `'base_rest_url' => env('VONAGE_BASE_REST_URL'),` to the config, then set the env var. Sending works. Delivery receipts don't yet.
+Laravel's built-in SMS channel passes `config/vonage.php` to that client. Add `'base_rest_url' => env('VONAGE_BASE_REST_URL'),` to the config, then set the env var. For inbound SMS and receipts, see [Webhooks](#webhooks).
 
 **New app?** Use the SMSGate API, so any [SMSGate client library](https://docs.sms-gate.app/integration/client-libraries/) works. Base URL `https://<your-worker>/api/3rdparty/v1`, Basic auth with any username and your key as the password.
 
@@ -93,7 +93,25 @@ curl https://<your-worker>/api/3rdparty/v1/messages -u "barta:$KEY" \
   -d '{"phoneNumbers":["+64211234567"],"textMessage":{"text":"Hello"}}'
 ```
 
-Received SMS show up at `GET /api/3rdparty/v1/inbox` and in signed webhooks (`sms:received`, `sms:sent`, `sms:failed`).
+Received SMS show up at `GET /api/3rdparty/v1/inbox`.
+
+## Webhooks
+
+Register one per event (`sms:received`, `sms:sent`, `sms:failed`). Add `format` to get it in the shape your app already parses:
+
+```sh
+curl https://<your-worker>/api/3rdparty/v1/webhooks -u "barta:$KEY" -H "content-type: application/json" \
+  -d '{"url":"https://your.app/sms","event":"sms:received","format":"twilio"}'
+```
+
+| `format` | Looks like | Verify with |
+|---|---|---|
+| `smsgate` (default) | SMSGate webhook | `X-Signature`, HMAC-SHA256 with `WEBHOOK_SIGNING_KEY` |
+| `twilio` | Twilio inbound SMS / status callback | `twilio.validateRequest`, auth token = `WEBHOOK_SIGNING_KEY` |
+| `telnyx` | `message.received` / `message.sent` / `message.finalized` | Telnyx SDK `webhooks.unwrap`, public key from `GET /admin/webhook-keys` |
+| `vonage` | Vonage inbound SMS / delivery receipt (JSON) | Vonage SDK `verifySignature`, algorithm SHA256HMAC, secret = `WEBHOOK_SIGNING_KEY` |
+
+Each one is checked against the provider's official SDK in `test/e2e.sh`.
 
 ## Admin
 
@@ -102,12 +120,14 @@ Received SMS show up at `GET /api/3rdparty/v1/inbox` and in signed webhooks (`sm
 | `POST /admin/pairings` | one-time device pairing code, valid 10 minutes |
 | `POST /admin/keys` · `GET /admin/keys` · `DELETE /admin/keys/<id>` | API keys |
 | `GET /admin/devices` | devices, firmware, online state |
+| `GET /admin/webhook-keys` | public key for Telnyx-style webhook signatures |
 | `DELETE /admin/devices/<id>` | revoke a device and drop its link |
 
 All need `Authorization: Bearer $ADMIN_TOKEN`.
 
 ## Updating
 
+- **The agent:** run the install line again, without the code. It keeps the pairing.
 - **Forked?** Press **Sync fork** on GitHub. Cloudflare redeploys on its own.
 - **Used the Deploy button?** Your copy has no link back here. Run `git pull https://github.com/bartaHQ/barta main` in it and push.
 
@@ -122,7 +142,7 @@ More in [docs/architecture.md](docs/architecture.md). Router hardening and recov
 
 ## Coming next
 
-Telnyx and Vonage delivery events. Inbound SMS in each provider's webhook format. More devices: Android, MikroTik, GL.iNet.
+Delivery reports from the carrier (today `sent` means the modem accepted it). More devices: Android, MikroTik, GL.iNet.
 
 ## Develop
 

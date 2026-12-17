@@ -1,9 +1,10 @@
 #!/bin/sh
 # Installs barta-agent on OpenWrt / RutOS (procd) or systemd Linux.
-# Usage: wget -qO- https://{{HOST}}/install.sh | sh -s <pairing-code>
+# Install: wget -qO- https://{{HOST}}/install.sh | sh -s <pairing-code>
+# Update:  wget -qO- https://{{HOST}}/install.sh | sh   (keeps the pairing)
 set -e
 CODE="$1"
-[ -n "$CODE" ] || { echo "usage: sh -s <pairing-code>"; exit 1; }
+[ -n "$CODE" ] || [ -f /etc/barta.json ] || { echo "usage: sh -s <pairing-code>"; exit 1; }
 
 case "$(uname -m)" in
   armv7*) TARGET=armv7-unknown-linux-musleabihf ;;
@@ -23,7 +24,7 @@ fetch "$URL.sha256" /tmp/barta-agent.sha256
 [ "$(sha256sum "$BIN.new" | cut -d' ' -f1)" = "$(cut -d' ' -f1 /tmp/barta-agent.sha256)" ] || { echo "checksum mismatch"; rm -f "$BIN.new"; exit 1; }
 chmod 755 "$BIN.new" && mv "$BIN.new" "$BIN"
 
-"$BIN" pair "wss://{{HOST}}/agent" "$CODE"
+[ -z "$CODE" ] || "$BIN" pair "wss://{{HOST}}/agent" "$CODE"
 
 # Raspberry Pi and other systemd Linux (ModemManager does the SMS)
 if [ ! -f /etc/rc.common ] && command -v systemctl >/dev/null; then

@@ -6,7 +6,7 @@ baRTA (relay Text Anywhere) turns a SIM in your own hardware into an SMS API.
 your app ──HTTPS──▶ Cloudflare Worker ──▶ Hub (Durable Object, SQLite)
   SMSGate API                                  ▲
   SMTP2GO API                                  │ WSS, dialled OUT by the device
-  Twilio API (Telnyx, SNS, Vonage next)        │
+  Twilio + Telnyx APIs (SNS, Vonage next)      │
                                          barta-agent (on the TRB140)
                                                │
                                              gsmctl ──▶ SIM
@@ -23,7 +23,8 @@ your app ──HTTPS──▶ Cloudflare Worker ──▶ Hub (Durable Object, S
 - **Native API = SMSGate's 3rd-party API.** Its client libraries (Go, JS, PHP, Python, Rust) work as-is. Base: `/api/3rdparty/v1` or `/3rdparty/v1`.
 - **SMTP2GO compat.** `POST /v3/sms/send`. Swap the base URL and key. Nothing else changes.
 - **Twilio compat.** Messages create and fetch, signed status callbacks. Official SDKs need one line to change host.
-- Next, in order: Telnyx, AWS SNS, Vonage.
+- **Telnyx compat.** `POST /v2/messages`, `GET /v2/messages/{id}`. The official SDK only needs `TELNYX_BASE_URL`.
+- Next, in order: AWS SNS, Vonage.
 
 ## Device link
 

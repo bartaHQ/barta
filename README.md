@@ -52,6 +52,15 @@ $client = new \Twilio\Rest\Client('ACbarta', $key, null, null, new Barta());
 
 Sending and fetching messages work. Status callbacks carry `X-Twilio-Signature`; validate them with `WEBHOOK_SIGNING_KEY` as the auth token. `From` is ignored, since the SIM decides.
 
+**Already on Telnyx?** No code change. Set two env vars:
+
+```sh
+TELNYX_BASE_URL=https://<your-worker>/v2
+TELNYX_API_KEY=<your barta key>
+```
+
+Sending and retrieving messages work (checked with the Node SDK). Delivery webhooks aren't there yet.
+
 **New app?** Use the SMSGate API, so any [SMSGate client library](https://docs.sms-gate.app/integration/client-libraries/) works. Base URL `https://<your-worker>/api/3rdparty/v1`, Basic auth with any username and your key as the password.
 
 ```sh
@@ -89,7 +98,7 @@ More in [docs/architecture.md](docs/architecture.md). Router hardening and recov
 
 ## Coming next
 
-Telnyx, AWS SNS and Vonage compatible endpoints. More routers: Linux + ModemManager, Android, MikroTik, GL.iNet.
+AWS SNS and Vonage compatible endpoints. Telnyx delivery webhooks. More routers: Linux + ModemManager, Android, MikroTik, GL.iNet.
 
 ## Develop
 

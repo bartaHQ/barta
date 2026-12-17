@@ -61,6 +61,28 @@ TELNYX_API_KEY=<your barta key>
 
 Sending and retrieving messages work (checked with the Node SDK). Delivery webhooks aren't there yet.
 
+**Already on AWS SNS?** No code change. Make a key and use its `aws` credentials:
+
+```sh
+AWS_ENDPOINT_URL_SNS=https://<your-worker>
+AWS_ACCESS_KEY_ID=<aws.accessKeyId>
+AWS_SECRET_ACCESS_KEY=<aws.secretAccessKey>
+```
+
+`Publish` to a `PhoneNumber` works. The secret is derived from `ADMIN_TOKEN`, so rotating that token rotates every AWS secret.
+
+**Already on Vonage?** Point the SDK's REST host at barta and use your key as the API secret:
+
+```js
+new Vonage({ apiKey: "barta", apiSecret: KEY }, { restHost: "https://<your-worker>" }); // Node
+```
+
+```php
+new \Vonage\Client($credentials, ['base_rest_url' => 'https://<your-worker>']); // PHP
+```
+
+Laravel's built-in SMS channel passes `config/vonage.php` to that client. Add `'base_rest_url' => env('VONAGE_BASE_REST_URL'),` to the config, then set the env var. Sending works. Delivery receipts don't yet.
+
 **New app?** Use the SMSGate API, so any [SMSGate client library](https://docs.sms-gate.app/integration/client-libraries/) works. Base URL `https://<your-worker>/api/3rdparty/v1`, Basic auth with any username and your key as the password.
 
 ```sh
@@ -98,7 +120,7 @@ More in [docs/architecture.md](docs/architecture.md). Router hardening and recov
 
 ## Coming next
 
-AWS SNS and Vonage compatible endpoints. Telnyx delivery webhooks. More routers: Linux + ModemManager, Android, MikroTik, GL.iNet.
+Telnyx and Vonage delivery events. Inbound SMS in each provider's webhook format. More routers: Linux + ModemManager, Android, MikroTik, GL.iNet.
 
 ## Develop
 
